@@ -1,0 +1,8 @@
+groq>=0.11.0
+python-dotenv>=1.0.1
+edge-tts>=6.1.12
+moviepy>=2.0.0
+matplotlib>=3.8.0
+numpy>=1.26.0
+pillow>=10.0.0
+streamlit>=1.38.0
