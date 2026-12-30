@@ -19,6 +19,7 @@ from agents.youtube_agent import (
     extract_video_id, fetch_title, fetch_transcript, generate_study_pack,
     flowchart_to_dot, notes_to_markdown,
 )
+from agents.lesson_agent import set_api_key, get_active_api_key, test_api_key
 from google_auth import require_google_login, render_account_sidebar
 import gdrive_store
 
@@ -26,6 +27,24 @@ st.set_page_config(page_title="YouTube Study Pack", page_icon="▶️", layout="
 
 require_google_login()
 render_account_sidebar(on_logout=gdrive_store.clear_user_cache, key_prefix="yt")
+
+st.sidebar.header("🔑 Groq")
+if get_active_api_key():
+    st.sidebar.success("🟢 Connected (your own key)")
+    if st.sidebar.button("🔓 Disconnect key", use_container_width=True, key="yt_disconnect"):
+        set_api_key("")
+        st.session_state.groq_connected = False
+        st.rerun()
+else:
+    yt_key = st.sidebar.text_input("Groq API key", type="password", placeholder="gsk_...", key="yt_groq_key")
+    if st.sidebar.button("🔌 Connect", use_container_width=True, key="yt_connect"):
+        try:
+            test_api_key(yt_key)
+            set_api_key(yt_key)
+            st.session_state.groq_connected = True
+            st.rerun()
+        except Exception as exc:  # noqa: BLE001
+            st.sidebar.error(f"❌ {exc}")
 
 # ---------------------------------------------------------------------------
 # Session state (everything is cached per video id so tabs / reruns are cheap)
@@ -63,7 +82,10 @@ with st.expander("Transcript not available? Paste it manually"):
         placeholder="Optional. If filled in, this is used instead of fetching captions from YouTube.",
     )
 
-if st.button("✨ Generate study pack", type="primary", use_container_width=True, disabled=not url.strip()):
+if not get_active_api_key():
+    st.warning("🔑 Connect your own Groq API key in the sidebar first.")
+
+if st.button("✨ Generate study pack", type="primary", use_container_width=True, disabled=(not url.strip() or not get_active_api_key())):
     try:
         video_id = extract_video_id(url)
         with st.status("Working…", expanded=True) as status:

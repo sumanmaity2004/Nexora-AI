@@ -669,38 +669,53 @@ def _get_client() -> Groq:
     api_key = get_active_api_key()
     if not api_key:
         raise RuntimeError(
-            "No Groq API key set. Paste one in the app's sidebar and click Connect, "
-            "or copy .env.example to .env and add your GROQ_API_KEY."
+            "No Groq API key connected. Paste your own Groq API key in the sidebar "
+            "and click Connect."
         )
     return Groq(api_key=api_key, max_retries=5)  # waits and retries on 429
 
 
 # ---------------------------------------------------------------------------
-# RUNTIME API KEY
+# RUNTIME API KEY (strictly per-user session in Streamlit)
 # ---------------------------------------------------------------------------
-# Lets the frontend accept a Groq API key pasted directly into the app (a
-# "Connect" box) instead of requiring a pre-configured .env file. Once set,
-# this ALWAYS takes priority over any .env value for every call made in
-# this process -- so pasting a key and clicking Connect is enough to start
-# using the app immediately, no restart needed. Never written to disk;
-# lives only in memory for the life of this process (mirrors how the
-# frontend only keeps it in Streamlit's session state).
-_runtime_api_key = None
+# Inside Streamlit, each user's pasted Groq API key is stored ONLY in their
+# own `st.session_state["groq_api_key"]` — never in a shared global variable
+# and never falling back to a server-wide GROQ_API_KEY env var / secret.
+# Outside Streamlit (CLI scripts), `_cli_runtime_api_key` or GROQ_API_KEY is
+# used as usual.
+_cli_runtime_api_key = None
+
+
+def _in_streamlit_session() -> bool:
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return get_script_run_ctx() is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def set_api_key(api_key: str) -> None:
-    """Sets (or clears, if given a falsy value) the Groq API key used for
-    every subsequent call. Called by the frontend when the user pastes a
-    key and clicks Connect."""
-    global _runtime_api_key
-    _runtime_api_key = (api_key or "").strip() or None
+    """Sets (or clears, if given a falsy value) the active user's Groq API key."""
+    cleaned = (api_key or "").strip() or None
+    if _in_streamlit_session():
+        import streamlit as st
+        if cleaned:
+            st.session_state["groq_api_key"] = cleaned
+        else:
+            st.session_state.pop("groq_api_key", None)
+        return
+    global _cli_runtime_api_key
+    _cli_runtime_api_key = cleaned
 
 
 def get_active_api_key():
-    """Returns whichever API key is currently in effect -- a
-    runtime-pasted key always wins over the .env value -- or None if
-    neither is set."""
-    return _runtime_api_key or os.environ.get("GROQ_API_KEY")
+    """Returns the current user's Groq API key (from their own Streamlit
+    session state when running the web app), or None if they haven't
+    connected one."""
+    if _in_streamlit_session():
+        import streamlit as st
+        return st.session_state.get("groq_api_key") or None
+    return _cli_runtime_api_key or os.environ.get("GROQ_API_KEY")
 
 
 def test_api_key(api_key: str) -> None:

@@ -422,14 +422,12 @@ render_account_sidebar(on_logout=gdrive_store.clear_user_cache, key_prefix="main
 
 st.sidebar.header("🔑 Connect to Groq")
 
-env_key_present = bool(os.environ.get("GROQ_API_KEY"))
-
 pasted_key = st.sidebar.text_input(
     "Groq API key",
     type="password",
     placeholder="gsk_...",
-    help="Get one free at console.groq.com/keys. Kept only in this browser "
-         "session's memory -- never written to disk.",
+    help="Get one free at console.groq.com/keys. Kept only in your own browser "
+         "session's memory — never shared with other users or written to disk.",
 )
 
 if st.sidebar.button("🔌 Connect", use_container_width=True):
@@ -446,14 +444,15 @@ if st.sidebar.button("🔌 Connect", use_container_width=True):
                     st.session_state.groq_connected = False
                     st.error(f"❌ {exc}")
 
-if st.session_state.groq_connected:
-    st.sidebar.success("🟢 Connected")
-elif env_key_present:
-    st.sidebar.caption("🟡 Using GROQ_API_KEY from .env (untested — paste a key above and Connect to verify)")
-else:
-    st.sidebar.caption("🔴 Not connected yet — paste a key above and click Connect")
-
 groq_ready = bool(get_active_api_key())
+if groq_ready:
+    st.sidebar.success("🟢 Connected (your own key)")
+    if st.sidebar.button("🔓 Disconnect key", use_container_width=True):
+        set_api_key("")
+        st.session_state.groq_connected = False
+        st.rerun()
+else:
+    st.sidebar.caption("🔴 Not connected yet — paste your own Groq API key above and click Connect")
 
 st.sidebar.markdown("---")
 

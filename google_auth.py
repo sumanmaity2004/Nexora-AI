@@ -220,6 +220,8 @@ def logout(on_logout=None) -> None:
         "google_user",
         "google_auth_url",
         "google_oauth_state",
+        "groq_api_key",
+        "groq_connected",
         "gdrive_folder_id",
         "gdrive_videos",
         "gdrive_videos_loaded",

@@ -144,13 +144,14 @@ def _client():
         raise RuntimeError("Needs the `openai` package: pip install openai") from exc
 
     base_url = os.environ.get("LLM_BASE_URL")
-    key = os.environ.get("GROQ_API_KEY")
+    from agents.lesson_agent import get_active_api_key
+    key = get_active_api_key()
     if key:
         base_url = base_url or GROQ_BASE_URL
     else:
-        key = os.environ.get("OPENAI_API_KEY")
-    if not key:
-        raise RuntimeError("Set GROQ_API_KEY (or OPENAI_API_KEY) in your environment or a .env file.")
+        raise RuntimeError(
+            "No Groq API key connected. Paste your own Groq API key in the sidebar and click Connect."
+        )
     return OpenAI(api_key=key, base_url=base_url) if base_url else OpenAI(api_key=key)
 
 

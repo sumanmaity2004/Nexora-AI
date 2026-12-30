@@ -68,13 +68,18 @@ def reset_outputs():
 # ---- sidebar: connect + upload --------------------------------------------
 st.sidebar.header("🔑 Groq")
 if get_active_api_key():
-    st.sidebar.success("🟢 Key active")
+    st.sidebar.success("🟢 Connected (your own key)")
+    if st.sidebar.button("🔓 Disconnect key", use_container_width=True, key="ds_disconnect"):
+        set_api_key("")
+        st.session_state.groq_connected = False
+        st.rerun()
 else:
     pasted = st.sidebar.text_input("Groq API key", type="password", placeholder="gsk_...")
     if st.sidebar.button("🔌 Connect", use_container_width=True):
         try:
             test_api_key(pasted)
             set_api_key(pasted)
+            st.session_state.groq_connected = True
             st.rerun()
         except Exception as exc:  # noqa: BLE001
             st.sidebar.error(f"❌ {exc}")
