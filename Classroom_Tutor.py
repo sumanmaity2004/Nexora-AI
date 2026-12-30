@@ -32,6 +32,7 @@ Place this file in the same folder as composer.py / voice.py / document_tools.py
 (the project root) so the existing imports resolve.
 """
 
+import html
 import json
 import os
 import random
@@ -52,16 +53,19 @@ from agents.lesson_agent import (
 from agents.youtube_agent import generate_study_pack, flowchart_to_dot, notes_to_markdown
 from document_tools import extract_document_text
 from google_auth import require_google_login, get_credentials, render_account_sidebar
+from ui_theme import apply_theme, render_hero, render_feature_cards
 import gdrive_store
 import composer
 import voice as voice_module
 
 
 st.set_page_config(
-    page_title="AI Technical Classroom Tutor",
+    page_title="Nexora AI — Classroom Tutor",
     page_icon="🎓",
     layout="centered",
 )
+
+apply_theme()
 
 # Public privacy policy page (no sign-in required) for Google OAuth Branding.
 if st.query_params.get("page") == "privacy":
@@ -663,16 +667,24 @@ def generate_one_video(label: str, chapter_topic: str, status, progress_slot=Non
 # Main area
 # ---------------------------------------------------------------------------
 
-st.title("🎓 AI Technical Classroom Tutor")
-st.write(
-    "Turn any technical or academic topic -- or an uploaded document -- into a "
-    "narrated, animated classroom-style video. Break it into chapters and "
-    "generate one video per chapter instead of one giant video."
+hero_pills = [
+    (f"☁️ {existing_count} video{'s' if existing_count != 1 else ''} on Drive", "cyan"),
+    ("🟢 Groq Connected" if groq_ready else "🔑 Connect Groq key", "green" if groq_ready else "amber"),
+    (f"🎙️ {selected_label}", "indigo"),
+]
+render_hero(
+    badge="🎓 Nexora AI · Classroom Tutor",
+    title="AI Technical Classroom Tutor",
+    subtitle=(
+        "Turn any technical topic or uploaded document into narrated, animated lesson videos. "
+        "Break it into chapters, save automatically to your Google Drive, and master it with quizzes & flashcards."
+    ),
+    pills=hero_pills,
 )
 
 if not groq_ready:
     st.warning(
-        "🔑 Not connected to Groq yet. Paste your API key in the sidebar and click "
+        "🔑 Not connected to Groq yet. Paste **your own** Groq API key in the sidebar and click "
         "**Connect** before generating anything. Get a free key at "
         "[console.groq.com/keys](https://console.groq.com/keys)."
     )
@@ -1153,12 +1165,21 @@ if newest_first_videos and st.session_state.selected_run_name:
                     revealed = st.session_state.study_fc_show[s_key]
 
                     st.progress((pos + 1) / len(order), text=f"Card {pos + 1} of {len(order)}")
-                    with st.container(border=True):
-                        st.markdown(f"### {card['front']}")
-                        if revealed:
-                            st.success(card["back"])
-                        else:
-                            st.caption("Try to recall the answer, then reveal it.")
+                    back_html = (
+                        f'<div class="nx-fc-back">{html.escape(card["back"])}</div>'
+                        if revealed
+                        else '<div class="nx-fc-back" style="color:#64748B;font-size:0.86rem;">Try to recall the answer, then click Reveal.</div>'
+                    )
+                    st.markdown(
+                        f"""
+                        <div class="nx-flashcard">
+                            <div class="nx-fc-label">Flashcard {pos + 1} of {len(order)}</div>
+                            <div class="nx-fc-front">{html.escape(card["front"])}</div>
+                            {back_html}
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
 
                     fc1, fc2, fc3, fc4 = st.columns(4)
                     fc1.button("⬅️ Prev", on_click=_study_fc_move, args=(s_key, -1),
@@ -1190,8 +1211,8 @@ if newest_first_videos and st.session_state.selected_run_name:
                 st.rerun()
 
 if not st.session_state.subtopics_result and not newest_first_videos and not break_clicked:
-    st.info(
-        "Enter a topic, or switch to **Upload a document** in the sidebar. Click "
-        "**Break into subtopics** to get a chapter list first, or just click "
-        "**Generate video** below to make one video for the whole topic/document."
-    )
+    render_feature_cards([
+        ("1️⃣", "Connect Groq Key", "Paste your free key from console.groq.com/keys in the sidebar to unlock AI generation."),
+        ("2️⃣", "Topic or Document", "Type any technical topic or upload a PDF, DOCX, TXT, or image, then split into chapters."),
+        ("3️⃣", "Generate & Save", "Watch narrated videos straight from your Google Drive and study with quizzes & notes."),
+    ])

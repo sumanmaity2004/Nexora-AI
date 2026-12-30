@@ -10,6 +10,7 @@ frontend.py. Run the app as usual:
     streamlit run frontend.py
 """
 
+import html
 import random
 import traceback
 
@@ -21,10 +22,12 @@ from agents.youtube_agent import (
 )
 from agents.lesson_agent import set_api_key, get_active_api_key, test_api_key
 from google_auth import require_google_login, render_account_sidebar
+from ui_theme import apply_theme, render_hero, render_feature_cards
 import gdrive_store
 
-st.set_page_config(page_title="YouTube Study Pack", page_icon="▶️", layout="centered")
+st.set_page_config(page_title="Nexora AI — YouTube Study Pack", page_icon="▶️", layout="centered")
 
+apply_theme()
 require_google_login()
 render_account_sidebar(on_logout=gdrive_store.clear_user_cache, key_prefix="yt")
 
@@ -66,8 +69,16 @@ for key, default in {
 # Input
 # ---------------------------------------------------------------------------
 
-st.title("▶️ YouTube Study Pack")
-st.write("Paste a YouTube link and get a summary, notes, flashcards, a flowchart and a quiz.")
+render_hero(
+    badge="▶️ Nexora AI · Video Notes",
+    title="YouTube Study Pack",
+    subtitle="Paste any YouTube lecture URL with captions to instantly generate a summary, structured notes, flashcards, flowchart, and quiz.",
+    pills=[
+        ("🟢 Groq Connected" if get_active_api_key() else "🔑 Connect Groq key", "green" if get_active_api_key() else "amber"),
+        ("🃏 Interactive flashcards", "indigo"),
+        ("📝 Auto-graded quiz", "cyan"),
+    ],
+)
 
 url = st.text_input("YouTube URL", placeholder="https://www.youtube.com/watch?v=...")
 
@@ -120,7 +131,11 @@ if st.button("✨ Generate study pack", type="primary", use_container_width=True
 
 vid = st.session_state.yt_current
 if not vid or vid not in st.session_state.yt_packs:
-    st.info("Paste a link above and click **Generate study pack**. It works for any video that has captions.")
+    render_feature_cards([
+        ("🔗", "Paste a Link", "Works with any YouTube tutorial, lecture, or explainer video that has captions."),
+        ("🗒️", "Notes & Flowchart", "Get crisp bullet notes you can download as Markdown plus a visual concept flowchart."),
+        ("🧠", "Active Recall", "Test yourself right away with shuffled flashcards and a scored multiple-choice quiz."),
+    ])
     st.stop()
 
 entry = st.session_state.yt_packs[vid]
@@ -199,12 +214,21 @@ with tab_cards:
         card = cards[order[pos]]
 
         st.progress((pos + 1) / len(order), text=f"Card {pos + 1} of {len(order)}")
-        with st.container(border=True):
-            st.markdown(f"### {card['front']}")
-            if st.session_state.yt_fc_show[vid]:
-                st.success(card["back"])
-            else:
-                st.caption("Try to recall the answer, then reveal it.")
+        yt_back_html = (
+            f'<div class="nx-fc-back">{html.escape(card["back"])}</div>'
+            if st.session_state.yt_fc_show[vid]
+            else '<div class="nx-fc-back" style="color:#64748B;font-size:0.86rem;">Try to recall the answer, then click Reveal.</div>'
+        )
+        st.markdown(
+            f"""
+            <div class="nx-flashcard">
+                <div class="nx-fc-label">Flashcard {pos + 1} of {len(order)}</div>
+                <div class="nx-fc-front">{html.escape(card["front"])}</div>
+                {yt_back_html}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
         c1, c2, c3, c4 = st.columns(4)
         c1.button("⬅️ Prev", on_click=_fc_move, args=(-1,), use_container_width=True, key=f"fcp_{vid}")

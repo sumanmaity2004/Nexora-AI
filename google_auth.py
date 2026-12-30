@@ -17,6 +17,7 @@ list, download, and delete ONLY the video/lesson files it creates inside each
 user's own Google Drive (never touching their other Drive files).
 """
 
+import html
 import json
 import os
 import secrets
@@ -30,6 +31,8 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
+
+from ui_theme import apply_theme, render_hero, render_feature_cards
 
 load_dotenv()
 
@@ -315,27 +318,45 @@ def _render_google_button(auth_url: str) -> None:
         <style>
         .g-signin-wrap {{
             display: flex;
-            justify-content: center;
-            margin: 1.5rem 0 0.75rem 0;
+            flex-direction: column;
+            align-items: center;
+            gap: 12px;
+            margin: 1.6rem 0 0.85rem 0;
         }}
         .g-signin-btn {{
             display: inline-flex;
             align-items: center;
             gap: 12px;
-            background: #ffffff;
-            color: #1f1f1f !important;
-            border: 1px solid #dadce0;
-            border-radius: 8px;
-            padding: 12px 24px;
-            font-size: 16px;
-            font-weight: 600;
+            background: #FFFFFF;
+            color: #0F172A !important;
+            border: 1px solid rgba(255, 255, 255, 0.9);
+            border-radius: 12px;
+            padding: 14px 30px;
+            font-size: 15.5px;
+            font-weight: 700;
             text-decoration: none !important;
-            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-            transition: box-shadow 0.15s ease, background 0.15s ease;
+            box-shadow: 0 10px 30px rgba(99, 102, 241, 0.25), 0 2px 6px rgba(0, 0, 0, 0.18);
+            transition: transform 0.15s ease, box-shadow 0.18s ease, background 0.15s ease;
         }}
         .g-signin-btn:hover {{
-            background: #f8f9fa;
-            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+            background: #F8FAFC;
+            transform: translateY(-2px);
+            box-shadow: 0 14px 36px rgba(99, 102, 241, 0.38), 0 4px 10px rgba(0, 0, 0, 0.22);
+        }}
+        .g-privacy-note {{
+            text-align: center;
+            font-size: 0.8rem;
+            color: #94A3B8;
+            line-height: 1.5;
+            max-width: 560px;
+            margin: 0.25rem auto 0 auto;
+        }}
+        .g-privacy-note a {{
+            color: #818CF8 !important;
+            text-decoration: none;
+        }}
+        .g-privacy-note a:hover {{
+            text-decoration: underline;
         }}
         </style>
         <div class="g-signin-wrap">
@@ -346,7 +367,7 @@ def _render_google_button(auth_url: str) -> None:
                     <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/>
                     <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/>
                 </svg>
-                Sign in with Google
+                Continue with Google
             </a>
         </div>
         """,
@@ -360,6 +381,7 @@ def require_google_login() -> dict:
     When signed in, returns `{"email", "name", "picture", "sub"}`.
     When signed out, renders the login screen and calls `st.stop()`.
     """
+    apply_theme()
     config = get_oauth_config()
 
     if config is not None and get_credentials() is None:
@@ -371,12 +393,25 @@ def require_google_login() -> dict:
     if user is not None:
         return user
 
-    st.title("🎓 AI Technical Classroom Tutor")
-    st.markdown(
-        "Sign in with your **Google / Gmail** account to continue. "
-        "Every lesson video you generate is saved directly to **your own Google Drive** "
-        "(inside an `AI Technical Tutor Videos` folder)."
+    render_hero(
+        badge="✨ Nexora AI · Learning Studio",
+        title="Turn any topic or PDF into narrated lesson videos",
+        subtitle=(
+            "Create animated classroom videos, quizzes, flashcards, notes, and flowcharts "
+            "in minutes. Sign in with Gmail so every video saves privately to your own Google Drive."
+        ),
+        pills=[
+            ("🔐 Private per-user Drive", "green"),
+            ("🔑 Bring your own Groq key", "indigo"),
+            ("🌍 Multi-language narration", "cyan"),
+        ],
     )
+
+    render_feature_cards([
+        ("🎬", "Animated AI Lessons", "Break any topic or document into chapters with narrated, visual classroom videos."),
+        ("☁️", "Your Own Google Drive", "Every generated MP4 and lesson file lives inside your personal Drive folder."),
+        ("📚", "Complete Study Suite", "Get auto-generated quizzes, flashcards, notes, flowcharts, and Document Q&A."),
+    ])
 
     if config is None:
         st.error("Google Sign-In is not configured yet.")
@@ -403,9 +438,15 @@ def require_google_login() -> dict:
     auth_url = _get_or_create_auth_url(config)
     _render_google_button(auth_url)
 
-    st.caption(
-        "Privacy: We only request access to your email/profile and files created by this app "
-        "(`drive.file` scope). We cannot see or access any other files in your Google Drive."
+    st.markdown(
+        """
+        <p class="g-privacy-note">
+            🔒 We only request your email/profile and <code>drive.file</code> access for files created
+            by this app — we never see your other Drive files.
+            · <a href="?page=privacy" target="_blank" rel="noopener">Privacy Policy</a>
+        </p>
+        """,
+        unsafe_allow_html=True,
     )
     st.stop()
 
@@ -416,17 +457,29 @@ def render_account_sidebar(on_logout=None, key_prefix: str = "acct") -> None:
     if not user:
         return
 
-    with st.sidebar:
-        col_pic, col_info = st.columns([1, 4], vertical_alignment="center")
-        with col_pic:
-            if user.get("picture"):
-                st.image(user["picture"], width=36)
-            else:
-                st.markdown("👤")
-        with col_info:
-            st.markdown(f"**{user.get('name', 'User')}**")
-            st.caption(user.get("email", ""))
+    name = html.escape(user.get("name") or "User")
+    email = html.escape(user.get("email") or "")
+    picture = (user.get("picture") or "").strip()
+    initial = html.escape((user.get("name") or user.get("email") or "U")[:1].upper())
 
+    if picture:
+        avatar_html = f'<img class="nx-acct-avatar" src="{html.escape(picture)}" alt="avatar" />'
+    else:
+        avatar_html = f'<div class="nx-acct-avatar-fallback">{initial}</div>'
+
+    with st.sidebar:
+        st.markdown(
+            f"""
+            <div class="nx-acct-card">
+                {avatar_html}
+                <div class="nx-acct-meta">
+                    <div class="nx-acct-name">{name}</div>
+                    <div class="nx-acct-email">{email}</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
         if st.button("🚪 Sign out", use_container_width=True, key=f"{key_prefix}_signout"):
             logout(on_logout=on_logout)
             st.rerun()

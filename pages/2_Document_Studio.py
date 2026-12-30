@@ -24,10 +24,12 @@ from agents.document_agent import (
     semantic_search_available, MAX_CONDENSED_CHARS,
 )
 from google_auth import require_google_login, render_account_sidebar
+from ui_theme import apply_theme, render_hero, render_feature_cards
 import gdrive_store
 
-st.set_page_config(page_title="Document Studio", page_icon="📚", layout="centered")
+st.set_page_config(page_title="Nexora AI — Document Studio", page_icon="📚", layout="centered")
 
+apply_theme()
 require_google_login()
 render_account_sidebar(on_logout=gdrive_store.clear_user_cache, key_prefix="ds")
 
@@ -119,13 +121,25 @@ elif st.session_state.ds_key is not None:
     reset_outputs()
 
 # ---- main -------------------------------------------------------------------
-st.title("📚 Document Studio")
-st.write("Upload a document, then ask questions or generate a summary, notes, flashcards, a flowchart and a quiz.")
+render_hero(
+    badge="📚 Nexora AI · Document Studio",
+    title="Document Studio",
+    subtitle="Upload PDFs, Word docs, Markdown, or scanned images to chat with hybrid RAG search and generate complete study kits.",
+    pills=[
+        ("🟢 Groq Connected" if get_active_api_key() else "🔑 Connect Groq key", "green" if get_active_api_key() else "amber"),
+        ("🔎 Hybrid RAG Q&A", "indigo"),
+        ("🖼️ OCR support", "cyan"),
+    ],
+)
 
 text, name = st.session_state.ds_text, st.session_state.ds_name
 
 if not text:
-    st.info("Upload a document in the sidebar to get started.")
+    render_feature_cards([
+        ("📄", "Upload Any File", "Supports PDF, DOCX, TXT, MD, and images (PNG/JPG/etc.) with automatic OCR fallback."),
+        ("💬", "Ask Anything", "Chat directly with your document and inspect the exact excerpts used for each answer."),
+        ("✨", "Study Pack + Quiz", "Long files are condensed section-by-section so summaries, notes, and quizzes cover it all."),
+    ])
     st.stop()
 if not get_active_api_key():
     st.warning("Connect your Groq API key in the sidebar (or on the main page) first.")
