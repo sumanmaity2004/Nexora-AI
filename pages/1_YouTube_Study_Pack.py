@@ -12,6 +12,7 @@ frontend.py. Run the app as usual:
 
 import html
 import random
+import re
 import traceback
 
 import streamlit as st
@@ -86,11 +87,33 @@ col_a, col_b = st.columns(2)
 num_flashcards = col_a.slider("Flashcards", 5, 20, 10)
 num_questions = col_b.slider("Quiz questions", 3, 10, 5)
 
-with st.expander("Transcript not available? Paste it manually"):
+def _clean_subtitle_text(raw: str) -> str:
+    """Strips SRT/VTT headers, cue numbers, and timestamps from uploaded transcript files."""
+    lines = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.upper() == "WEBVTT" or s.isdigit() or "-->" in s:
+            continue
+        s = re.sub(r"<[^>]+>", "", s)
+        if s:
+            lines.append(s)
+    return " ".join(lines)
+
+
+with st.expander("📋 Paste or upload transcript (use if auto-fetch is blocked on cloud)", expanded=st.session_state.get("yt_show_manual", False)):
+    st.caption(
+        "On YouTube: click **...more** under the video → **Show transcript** → copy the text and paste below "
+        "(or upload a `.txt`, `.srt`, or `.vtt` transcript file)."
+    )
+    uploaded_transcript = st.file_uploader(
+        "Upload transcript file (optional)",
+        type=["txt", "srt", "vtt"],
+        key="yt_transcript_file",
+    )
     manual_transcript = st.text_area(
         "Transcript text",
         height=160,
-        placeholder="Optional. If filled in, this is used instead of fetching captions from YouTube.",
+        placeholder="Optional. If filled in (or uploaded above), this is used instead of fetching captions from YouTube.",
     )
 
 if not get_active_api_key():
@@ -101,7 +124,11 @@ if st.button("✨ Generate study pack", type="primary", use_container_width=True
         video_id = extract_video_id(url)
         with st.status("Working…", expanded=True) as status:
             status.write("Fetching transcript…")
-            transcript = manual_transcript.strip() or fetch_transcript(video_id)
+            file_text = ""
+            if uploaded_transcript is not None:
+                raw_bytes = uploaded_transcript.read()
+                file_text = _clean_subtitle_text(raw_bytes.decode("utf-8", errors="ignore"))
+            transcript = manual_transcript.strip() or file_text.strip() or fetch_transcript(video_id)
             title = fetch_title(video_id)
             status.write(f"**{title}** — {len(transcript):,} characters of transcript.")
 
@@ -112,6 +139,7 @@ if st.button("✨ Generate study pack", type="primary", use_container_width=True
             )
             status.update(label="Study pack ready", state="complete", expanded=False)
 
+        st.session_state.yt_show_manual = False
         st.session_state.yt_packs[video_id] = {"title": title, "url": url.strip(), "pack": pack}
         st.session_state.yt_current = video_id
         # fresh flashcard / quiz state for this video
@@ -121,9 +149,18 @@ if st.button("✨ Generate study pack", type="primary", use_container_width=True
         st.session_state.yt_quiz_round[video_id] = st.session_state.yt_quiz_round.get(video_id, 0) + 1
         st.session_state.yt_quiz_done[video_id] = False
     except Exception as exc:  # noqa: BLE001
-        st.error(f"❌ {exc}")
-        with st.expander("Full traceback"):
-            st.code(traceback.format_exc())
+        msg = str(exc)
+        if "blocked the transcript request" in msg.lower():
+            st.session_state.yt_show_manual = True
+            st.warning(
+                "YouTube blocks automatic transcript requests from cloud servers (like Streamlit Cloud). "
+                "Open **Paste or upload transcript** above to paste the YouTube transcript (click **...more → Show transcript** on YouTube) "
+                "or upload a `.txt` / `.srt` / `.vtt` file, then click **Generate study pack** again."
+            )
+        else:
+            st.error(f"❌ {exc}")
+            with st.expander("Full traceback"):
+                st.code(traceback.format_exc())
 
 # ---------------------------------------------------------------------------
 # Results
