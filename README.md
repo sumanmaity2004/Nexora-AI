@@ -1,74 +1,104 @@
-# Nexora-AI (AI Technical Classroom Tutor)
+# 🎓 AI Technical Classroom Tutor
 
-Turns any technical/academic topic into a narrated, animated classroom-style
-educational video (`output/final_lesson.mp4`).
+Turn any topic or uploaded document into narrated, animated lesson videos, then study it with Q&A, quizzes, notes, flashcards and flowcharts. Built with Streamlit and Groq.
+
+## Features
+
+**Classroom Tutor (main page)**
+- Topic or document → chapter breakdown → one video per chapter (or batch)
+- Narration in many languages; on-screen text stays English
+- Per-video quiz, summary, notes, flashcards and flowchart
+- Video library in the sidebar with YouTube-style keyboard shortcuts
+
+**Document Studio (`pages/2_Document_Studio.py`)**
+- Upload PDF, DOCX, TXT, MD or images (scanned files are read with OCR)
+- 💬 **Ask**: chat with your document, with source excerpts shown
+- 📄 Summary · 🗒️ Notes (downloadable `.md`) · 🃏 Flashcards · 🔀 Flowchart · 📝 Quiz
+- Long documents are condensed section by section, so everything covers the whole file
+
+## How Q&A works
+
+| Document size | Behaviour |
+|---|---|
+| ≤ 12,000 chars | Sent to the model whole |
+| Larger | Chunked (1500 chars, 200 overlap), ranked by keyword (TF-IDF) + semantic similarity, merged with reciprocal rank fusion, top 5 sent |
+
+Without `sentence-transformers`, it falls back to keyword-only search.
+
+## Project structure
 
 ```
-TOPIC → Groq (openai/gpt-oss-120b) → lesson JSON → scene renderers
-      → Edge TTS narration → audio/video merge → final_lesson.mp4
+├── Classroom_Tutor.py          # main app (Streamlit entry point)
+├── google_auth.py              # Gmail / Google OAuth 2.0 sign-in
+├── gdrive_store.py             # per-user Google Drive video storage
+├── document_tools.py           # text extraction (PDF/DOCX/TXT/OCR)
+├── composer.py                 # builds the final lesson video
+├── voice.py                    # narration voices / TTS (Edge TTS)
+├── test.py
+├── requirements.txt
+├── .env / .env.example         # GROQ_API_KEY + Google OAuth credentials
+├── agents/
+│   ├── lesson_agent.py         # lessons, subtopics, quiz
+│   ├── youtube_agent.py        # study pack (summary, notes, cards, flowchart)
+│   └── document_agent.py       # RAG Q&A + long-document condensing
+├── pages/
+│   ├── 1_YouTube_Study_Pack.py
+│   └── 2_Document_Studio.py
+└── video/                      # scene renderers
+    ├── renderer.py             # scene dispatcher
+    ├── theme.py
+    ├── title.py · handwriting.py · equation.py · diagram.py · graph.py
+    ├── code.py · example.py · animation.py · classroom.py
+    └── summary.py
 ```
 
-## 1. Setup
+## Setup
 
 ```bash
-python -m venv venv
-source venv/bin/activate      # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env          # then edit .env and add your GROQ_API_KEY
 ```
 
-FFmpeg must be installed and on your PATH (it already is on most systems;
-on Windows, install it and make sure `ffmpeg -version` works in PowerShell).
+- `sentence-transformers` is optional (semantic search, pulls in PyTorch). Remove it from `requirements.txt` for keyword-only Q&A.
+- Install the **Tesseract** binary for OCR on images and scanned PDFs (or set `TESSERACT_CMD` to its path).
+- Get a free Groq key at [console.groq.com/keys](https://console.groq.com/keys), then paste it in the sidebar and click **Connect**, or set `GROQ_API_KEY` in `.env`.
 
-## 2. Run
+### Google Login & Google Drive setup
+
+Every user signs in with their own Gmail account, and every generated video (plus its `lesson.json` for quizzes/study materials) is saved inside that user's own Google Drive folder: **`AI Technical Tutor Videos`**.
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
+2. Go to **APIs & Services → Library** and enable **Google Drive API**.
+3. Go to **APIs & Services → OAuth consent screen**:
+   - Choose **External** (so any Gmail user can sign in).
+   - Add app name and contact email.
+   - Under **Scopes**, add `openid`, `userinfo.email`, `userinfo.profile`, and `.../auth/drive.file`.
+   - While in **Testing** mode, add the Gmail addresses you want to allow under **Test users** (publish the app when you want *anyone* with a Gmail account to log in).
+4. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**:
+   - Application type: **Web application**.
+   - **Authorized redirect URIs**: add `http://localhost:8501` (and your deployed URL if hosting online, e.g. `https://your-app.streamlit.app`).
+5. Copy the **Client ID** and **Client secret** into `.env` (or `.streamlit/secrets.toml` on Streamlit Cloud):
+   ```env
+   GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+   GOOGLE_CLIENT_SECRET=your-client-secret
+   GOOGLE_REDIRECT_URI=http://localhost:8501
+   ```
+   *(Alternatively, download the JSON file and save it as `client_secret.json` in the project root — it is already git-ignored.)*
+
+## Run
 
 ```bash
-python app.py
-# or
-python app.py --topic "Gradient Descent"
-python app.py --topic "Binary Search"
-python app.py --topic "Neural Networks" --voice en-US-JennyNeural
+streamlit run Classroom_Tutor.py
 ```
 
-The finished video is written to `output/final_lesson.mp4`, along with the
-generated lesson plan (`output/lesson.json`) and each scene's intermediate
-audio/video files (`output/scene_N.mp3`, `scene_N.mp4`).
+Use the sidebar page menu to switch to **Document Studio**.
 
-## 3. How it works
+## Notes
 
-- **`agents/lesson_agent.py`** asks Groq's `openai/gpt-oss-120b` model to
-  turn the topic into structured JSON: subject, level, learning objectives,
-  a list of scenes (each with a `type`, `title`, `narration`, `content`),
-  and a summary. If the model's response isn't valid JSON, it's retried
-  once with a correction prompt.
-- **`video/renderer.py`** validates every scene and dispatches it to the
-  matching renderer module by `scene["type"]` — all eleven allowed scene
-  types (`title`, `handwriting`, `equation`, `diagram`, `graph`, `code`,
-  `example`, `animation`, `table`, `comparison`, `summary`) map to a
-  renderer that exposes exactly one function: `render(scene, output_file)`.
-  If a renderer throws, a generic classroom-slide fallback is used instead
-  so one bad scene never breaks the whole video.
-- **`voice.py`** wraps Edge TTS, always creating output directories first
-  and using `pathlib` so paths are Windows-safe.
-- **`composer.py`** ties it together per scene: generate narration →
-  measure its real duration → render the visual to match that duration →
-  merge audio + video → and finally concatenate every scene into
-  `final_lesson.mp4`.
-
-## 4. Extending
-
-- Add a new scene type: create `video/<name>.py` with a `render(scene,
-  output_file)` function, add it to `ALLOWED_SCENE_TYPES` and
-  `_MODULE_FOR_TYPE` in `video/renderer.py`, and mention it in the
-  lesson-agent's system prompt.
-- Visual style (colors, fonts, sizes) all lives in one place:
-  `video/theme.py`.
-
-## 5. Notes
-
-- Voice generation requires internet access (Edge TTS calls a Microsoft
-  endpoint) even though lesson generation happens via Groq.
-- Default voice is `en-US-GuyNeural`; override with `--voice`.
-- Tested against: Gradient Descent, Binary Search, Neural Networks,
-  TCP/IP, SQL JOIN, Operating System Process Scheduling, Ohm's Law — the
-  architecture is topic-agnostic, not hard-coded to any one subject.
+- The API key is kept in memory only and never written to disk.
+- The first semantic-search run downloads the `all-MiniLM-L6-v2` model (~90 MB).
+- If the console fills with `torchvision` tracebacks, they're harmless watcher noise from `transformers`. Silence them with `.streamlit/config.toml`:
+  ```toml
+  [server]
+  fileWatcherType = "none"
+  ```
+- Condensing very long documents makes up to 20 Groq calls and may hit free-tier rate limits.

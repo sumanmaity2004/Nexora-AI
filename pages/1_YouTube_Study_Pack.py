@@ -19,8 +19,13 @@ from agents.youtube_agent import (
     extract_video_id, fetch_title, fetch_transcript, generate_study_pack,
     flowchart_to_dot, notes_to_markdown,
 )
+from google_auth import require_google_login, render_account_sidebar
+import gdrive_store
 
 st.set_page_config(page_title="YouTube Study Pack", page_icon="▶️", layout="centered")
+
+require_google_login()
+render_account_sidebar(on_logout=gdrive_store.clear_user_cache, key_prefix="yt")
 
 # ---------------------------------------------------------------------------
 # Session state (everything is cached per video id so tabs / reruns are cheap)

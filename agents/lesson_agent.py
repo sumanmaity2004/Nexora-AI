@@ -21,6 +21,9 @@ quiz grounded in a SPECIFIC lesson's actual scenes (titles + narration) so
 a learner can check their understanding of what that particular video
 covered, not generic trivia about the topic.
 
+All Groq calls are sized to fit inside a tokens-per-minute limit
+(TPM_LIMIT). Long documents are processed in chunks.
+
 This module intentionally has NO knowledge of any specific topic (e.g.
 Gradient Descent) baked in -- the architecture must work for any subject.
 """
@@ -35,6 +38,17 @@ from dotenv import load_dotenv
 load_dotenv()
 
 GROQ_MODEL = "openai/gpt-oss-120b"  # required model -- do not change to an env var or a smaller model
+
+# ---------------------------------------------------------------------------
+# TOKEN BUDGET
+# ---------------------------------------------------------------------------
+# Groq counts the prompt PLUS the reserved output tokens against the
+# tokens-per-minute limit, so both have to fit inside it together.
+TPM_LIMIT = 8000           # raise this if you upgrade your Groq tier
+TOKEN_MARGIN = 300         # safety margin for estimation error
+DEFAULT_MAX_OUTPUT = 2500
+LESSON_MAX_OUTPUT = 5500
+MIN_OUTPUT = 1000
 
 ALLOWED_SCENE_TYPES = [
     "title", "handwriting", "equation", "diagram", "graph", "code",
@@ -161,13 +175,25 @@ Remember: return ONLY the JSON object, nothing else.
 # ---------------------------------------------------------------------------
 # Lets a caller ground subtopic breakdown AND lesson content in the actual
 # text of a document the user uploaded, instead of only a bare topic
-# string. Character caps are conservative (~4 chars/token) so a document
-# of any length stays comfortably inside the model's context window --
-# long documents are truncated (keeping the head and tail, which usually
-# carry the intro/framing and the conclusion/summary) rather than sent
-# in full.
-MAX_SUBTOPIC_DOCUMENT_CHARS = 40000
-MAX_LESSON_DOCUMENT_CHARS = 24000
+# string. The character caps keep each request inside the token budget:
+# subtopic breakdown reads the whole document chunk by chunk, and lesson
+# generation picks the parts most relevant to the chapter.
+MAX_SUBTOPIC_DOCUMENT_CHARS = 12000   # per chunk
+MAX_LESSON_DOCUMENT_CHARS = 4000
+MAX_QUIZ_NARRATION_CHARS = 400        # per scene
+EXCERPT_CHUNK_CHARS = 800
+
+
+def _estimate_tokens(text: str) -> int:
+    """Rough token estimate. Non-ASCII characters cost far more tokens."""
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    return int((len(text) - non_ascii) / 3.5) + non_ascii
+
+
+def _char_limit(text: str, max_chars: int, token_budget: int) -> int:
+    """Shrinks a character cap for text that uses many tokens per character."""
+    tokens_per_char = max(_estimate_tokens(text), 1) / max(len(text), 1)
+    return min(max_chars, int(token_budget / tokens_per_char))
 
 
 def _truncate_document(text: str, max_chars: int) -> str:
@@ -177,6 +203,39 @@ def _truncate_document(text: str, max_chars: int) -> str:
     head = text[: int(max_chars * 0.7)]
     tail = text[-int(max_chars * 0.25):]
     return head + "\n\n[... middle of document truncated for length ...]\n\n" + tail
+
+
+def _split_text(text: str, size: int) -> list:
+    """Splits text into chunks of at most `size` characters, preferring
+    to cut at line breaks."""
+    chunks = []
+    text = text.strip()
+    while len(text) > size:
+        cut = text.rfind("\n", size // 2, size)
+        if cut == -1:
+            cut = size
+        chunks.append(text[:cut])
+        text = text[cut:].strip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
+def _relevant_excerpt(text: str, topic: str, max_chars: int) -> str:
+    """Picks the parts of a long document that best match the chapter topic,
+    kept in their original order."""
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    chunk_size = min(EXCERPT_CHUNK_CHARS, max_chars)
+    chunks = _split_text(text, chunk_size)
+    words = set(re.findall(r"\w{4,}", topic.lower()))
+    scores = [sum(chunk.lower().count(w) for w in words) for chunk in chunks]
+    if not any(scores):
+        return _truncate_document(text, max_chars)
+    best = sorted(range(len(chunks)), key=lambda i: scores[i], reverse=True)
+    picked = sorted(best[: max_chars // chunk_size])
+    return "\n\n".join(chunks[i] for i in picked)
 
 
 DOCUMENT_GROUNDING_TEMPLATE = """
@@ -215,17 +274,6 @@ screen with a renderer that only supports Latin/Cyrillic text. Do not
 translate code syntax, keywords, or mathematical notation.
 """
 
-CORRECTION_PROMPT_TEMPLATE = """Your previous response could not be parsed as valid JSON.
-Here is what you returned:
-
-{previous}
-
-The JSON parsing error was: {error}
-
-Return ONLY a corrected, single valid JSON object matching the required
-schema. No markdown fences, no commentary, no text before or after the JSON.
-"""
-
 # ---------------------------------------------------------------------------
 # ON-SCREEN LANGUAGE ENFORCEMENT
 # ---------------------------------------------------------------------------
@@ -249,10 +297,12 @@ schema. No markdown fences, no commentary, no text before or after the JSON.
 # nested fields is an error-prone task -- it reliably fixes some fields
 # and silently leaves others untouched. Instead, we extract ONLY the
 # violating field values (a handful of short strings, however long the
-# lesson is), translate just those in one small call, and patch them back
+# lesson is), translate just those in small batches, and patch them back
 # into the original lesson object by direct reference so nothing else can
 # possibly change. A hard, non-LLM scrub step guarantees the end result is
 # always render-safe even in the worst case.
+
+TRANSLATE_BATCH_SIZE = 20
 
 # Unicode ranges the bundled DejaVu Sans fonts can actually draw, plus the
 # punctuation/math/arrow/symbol ranges legitimately used in on-screen
@@ -339,22 +389,25 @@ Input:
 
 
 def _translate_onscreen_fields(client: Groq, refs: list, language_name: str) -> dict:
-    """Sends ONLY the small set of violating field values (not the whole
-    lesson) to Groq for translation, keyed by an opaque id. The payload
-    stays tiny regardless of lesson length, so it can never be truncated,
-    and the model has one narrow job instead of reproducing a large
-    document -- both far more reliable than a full-lesson round trip."""
-    items = {f"f{i}": text for i, (_path, text, _container, _key) in enumerate(refs)}
-    messages = [
-        {"role": "system", "content": "You translate short UI text fragments to English. You always return valid JSON only."},
-        {"role": "user", "content": ONSCREEN_FIELD_TRANSLATE_TEMPLATE.format(
-            language_name=language_name,
-            items=json.dumps(items, ensure_ascii=False, indent=2),
-        )},
-    ]
-    raw = _call_groq(client, messages)
-    candidate = _extract_json(raw)
-    return json.loads(candidate)
+    """Sends ONLY the violating field values (not the whole lesson) to Groq
+    for translation, keyed by an opaque id and split into small batches so
+    each request stays inside the token budget."""
+    items = [(f"f{i}", text) for i, (_path, text, _container, _key) in enumerate(refs)]
+    translated = {}
+
+    for start in range(0, len(items), TRANSLATE_BATCH_SIZE):
+        batch = dict(items[start:start + TRANSLATE_BATCH_SIZE])
+        messages = [
+            {"role": "system", "content": "You translate short UI text fragments to English. You always return valid JSON only."},
+            {"role": "user", "content": ONSCREEN_FIELD_TRANSLATE_TEMPLATE.format(
+                language_name=language_name,
+                items=json.dumps(batch, ensure_ascii=False, indent=2),
+            )},
+        ]
+        raw = _call_groq(client, messages)
+        translated.update(json.loads(_extract_json(raw)))
+
+    return translated
 
 
 def _fix_onscreen_language(client: Groq, lesson: dict, language_name: str, topic: str) -> dict:
@@ -596,7 +649,7 @@ def generate_quiz(lesson: dict, num_questions: int = 5) -> dict:
     scene_lines = []
     for scene in lesson.get("scenes", []):
         title = scene.get("title", "")
-        narration = (scene.get("narration") or "").strip()
+        narration = (scene.get("narration") or "").strip()[:MAX_QUIZ_NARRATION_CHARS]
         if title or narration:
             scene_lines.append(f"- {title}: {narration}")
     scene_summary = "\n".join(scene_lines) or "(no scene content available)"
@@ -609,26 +662,74 @@ def generate_quiz(lesson: dict, num_questions: int = 5) -> dict:
         {"role": "user", "content": user_prompt},
     ]
 
-    return _call_with_json_retry(client, messages, lambda data: _post_process_quiz(data))
+    return _call_with_json_retry(client, messages, _post_process_quiz)
 
 
 def _get_client() -> Groq:
-    api_key = os.environ.get("GROQ_API_KEY")
+    api_key = get_active_api_key()
     if not api_key:
         raise RuntimeError(
-            "GROQ_API_KEY is not set. Copy .env.example to .env and add your Groq API key."
+            "No Groq API key set. Paste one in the app's sidebar and click Connect, "
+            "or copy .env.example to .env and add your GROQ_API_KEY."
         )
-    return Groq(api_key=api_key)
+    return Groq(api_key=api_key, max_retries=5)  # waits and retries on 429
+
+
+# ---------------------------------------------------------------------------
+# RUNTIME API KEY
+# ---------------------------------------------------------------------------
+# Lets the frontend accept a Groq API key pasted directly into the app (a
+# "Connect" box) instead of requiring a pre-configured .env file. Once set,
+# this ALWAYS takes priority over any .env value for every call made in
+# this process -- so pasting a key and clicking Connect is enough to start
+# using the app immediately, no restart needed. Never written to disk;
+# lives only in memory for the life of this process (mirrors how the
+# frontend only keeps it in Streamlit's session state).
+_runtime_api_key = None
+
+
+def set_api_key(api_key: str) -> None:
+    """Sets (or clears, if given a falsy value) the Groq API key used for
+    every subsequent call. Called by the frontend when the user pastes a
+    key and clicks Connect."""
+    global _runtime_api_key
+    _runtime_api_key = (api_key or "").strip() or None
+
+
+def get_active_api_key():
+    """Returns whichever API key is currently in effect -- a
+    runtime-pasted key always wins over the .env value -- or None if
+    neither is set."""
+    return _runtime_api_key or os.environ.get("GROQ_API_KEY")
+
+
+def test_api_key(api_key: str) -> None:
+    """Verifies a key actually works via a free metadata call (listing
+    available models) rather than spending tokens on a real completion.
+    Raises a RuntimeError with Groq's own message on any failure
+    (invalid/expired/revoked key, network issue, etc.); returns None on
+    success. Does NOT call set_api_key() itself -- the caller decides
+    whether to activate the key only after this succeeds."""
+    key = (api_key or "").strip()
+    if not key:
+        raise RuntimeError("Please paste a Groq API key first.")
+    try:
+        Groq(api_key=key).models.list()
+    except Exception as exc:  # noqa: BLE001 - surface Groq's own error message to the UI
+        raise RuntimeError(f"Could not connect with this API key: {exc}") from exc
 
 
 def _extract_json(text: str) -> str:
     """Best-effort extraction of a JSON object from a possibly messy LLM
     response (e.g. wrapped in ```json fences or with stray text)."""
     text = text.strip()
-    # strip markdown code fences if present
-    fence_match = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
-    if fence_match:
-        return fence_match.group(1).strip()
+    # A response that already starts with "{" is used as-is, so code fences
+    # inside a JSON string are not mistaken for a wrapper.
+    if not text.startswith("{"):
+        # strip markdown code fences if present
+        fence_match = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+        if fence_match:
+            return fence_match.group(1).strip()
 
     # otherwise, find the first '{' and the matching last '}'
     start = text.find("{")
@@ -639,54 +740,54 @@ def _extract_json(text: str) -> str:
     return text
 
 
-def _call_groq(client: Groq, messages: list) -> str:
+def _call_groq(client: Groq, messages: list, max_tokens: int = DEFAULT_MAX_OUTPUT) -> str:
+    """Calls Groq, sizing the output so prompt + output fits the TPM limit."""
+    input_tokens = sum(_estimate_tokens(m["content"]) + 10 for m in messages)
+    available = TPM_LIMIT - TOKEN_MARGIN - input_tokens
+    if available < MIN_OUTPUT:
+        raise RuntimeError(f"Prompt too large for Groq's limit (~{input_tokens} tokens).")
+
     response = client.chat.completions.create(
         model=GROQ_MODEL,
         messages=messages,
         temperature=0.6,
-        max_tokens=8000,
+        max_completion_tokens=min(max_tokens, available),
+        reasoning_effort="low",  # leaves more of the budget for the JSON
     )
-    return response.choices[0].message.content
+    return response.choices[0].message.content or ""
 
 
-def _call_with_json_retry(client: Groq, messages: list, post_process):
+def _call_with_json_retry(client: Groq, messages: list, post_process,
+                          max_tokens: int = DEFAULT_MAX_OUTPUT):
     """Shared call-then-parse-then-retry-once flow used by generate_lesson,
     generate_subtopics, and generate_quiz. `post_process(dict) -> dict` is
     applied to whichever parse succeeds."""
-    raw = _call_groq(client, messages)
-    candidate = _extract_json(raw)
+    attempt_messages = messages
 
-    try:
-        data = json.loads(candidate)
-        return post_process(data)
-    except json.JSONDecodeError as first_error:
-        print(f"⚠  JSON parse failed, retrying with a correction prompt... ({first_error})")
-
-        messages.append({"role": "assistant", "content": raw})
-        messages.append({
-            "role": "user",
-            "content": CORRECTION_PROMPT_TEMPLATE.format(previous=raw[:4000], error=str(first_error)),
-        })
-
-        raw_retry = _call_groq(client, messages)
-        candidate_retry = _extract_json(raw_retry)
-
+    for attempt in range(2):
+        raw = _call_groq(client, attempt_messages, max_tokens)
         try:
-            data = json.loads(candidate_retry)
-            return post_process(data)
-        except json.JSONDecodeError as second_error:
-            raise RuntimeError(
-                "Groq did not return valid JSON after one retry.\n"
-                f"First error: {first_error}\nSecond error: {second_error}\n"
-                f"Last raw response:\n{raw_retry[:2000]}"
-            ) from second_error
+            return post_process(json.loads(_extract_json(raw)))
+        except json.JSONDecodeError as error:
+            if attempt == 1:
+                raise RuntimeError(
+                    f"Groq did not return valid JSON after one retry: {error}\n"
+                    f"Last raw response:\n{raw[:2000]}"
+                ) from error
+            print(f"⚠  JSON parse failed, retrying... ({error})")
+            # The bad reply is not sent back: it would exceed the token limit.
+            attempt_messages = messages[:-1] + [{
+                "role": "user",
+                "content": messages[-1]["content"]
+                + "\nKeep it concise and return only complete, valid JSON.",
+            }]
 
 
 def generate_lesson(topic: str, language: str = "english", language_name: str = None,
                      source_document: str = None) -> dict:
-    """Generates a full lesson JSON for `topic`. Retries once with a
-    correction prompt if the first response isn't valid JSON. Raises a
-    clear RuntimeError if it still fails after the retry.
+    """Generates a full lesson JSON for `topic`. Retries once if the first
+    response isn't valid JSON. Raises a clear RuntimeError if it still
+    fails after the retry.
 
     `language` / `language_name`: when set to anything other than English,
     the spoken "narration" of every scene is generated directly in that
@@ -695,19 +796,22 @@ def generate_lesson(topic: str, language: str = "english", language_name: str = 
     for why, and `_fix_onscreen_language` for how that's enforced.
 
     `source_document`, if given, is the extracted text of an uploaded
-    document (see generate_subtopics_from_document). It's appended to the
-    prompt so this specific chapter's content stays grounded in what the
-    document actually says, instead of the model inventing content purely
-    from the chapter title. Safe to omit for the plain typed-topic flow.
+    document (see generate_subtopics_from_document). The parts most relevant
+    to `topic` are appended to the prompt so this specific chapter's content
+    stays grounded in what the document actually says, instead of the model
+    inventing content purely from the chapter title. Safe to omit for the
+    plain typed-topic flow.
     """
     client = _get_client()
+    is_non_english = bool(language) and language.strip().lower() not in ("english", "en", "en-us", "en_us")
 
     user_prompt = USER_PROMPT_TEMPLATE.format(topic=topic)
     if source_document and source_document.strip():
+        excerpt_limit = _char_limit(source_document, MAX_LESSON_DOCUMENT_CHARS, 1200)
         user_prompt += DOCUMENT_GROUNDING_TEMPLATE.format(
-            document_excerpt=_truncate_document(source_document, MAX_LESSON_DOCUMENT_CHARS)
+            document_excerpt=_relevant_excerpt(source_document, topic, excerpt_limit)
         )
-    if language and language.strip().lower() not in ("english", "en", "en-us", "en_us"):
+    if is_non_english:
         user_prompt += LANGUAGE_INSTRUCTION_TEMPLATE.format(
             language_name=language_name or language
         )
@@ -717,9 +821,10 @@ def generate_lesson(topic: str, language: str = "english", language_name: str = 
         {"role": "user", "content": user_prompt},
     ]
 
-    lesson = _call_with_json_retry(client, messages, lambda data: _post_process(data, topic))
+    lesson = _call_with_json_retry(
+        client, messages, lambda data: _post_process(data, topic), max_tokens=LESSON_MAX_OUTPUT
+    )
 
-    is_non_english = language and language.strip().lower() not in ("english", "en", "en-us", "en_us")
     if is_non_english:
         violations = _collect_onscreen_violations(lesson)
         if violations:
@@ -759,7 +864,8 @@ def generate_subtopics(topic: str) -> dict:
 def generate_subtopics_from_document(document_text: str, filename: str = None) -> dict:
     """Like generate_subtopics(), but derives the chapter breakdown from
     the actual CONTENT of an uploaded document instead of a bare topic
-    string.
+    string. Long documents are processed chunk by chunk and the results
+    are merged.
 
     Returns the exact same shape as generate_subtopics(): {"topic": str,
     "subtopics": [{"id": int, "title": str, "description": str}, ...]} --
@@ -771,21 +877,37 @@ def generate_subtopics_from_document(document_text: str, filename: str = None) -
         raise RuntimeError("The uploaded document had no extractable text.")
 
     client = _get_client()
-    truncated = _truncate_document(document_text, MAX_SUBTOPIC_DOCUMENT_CHARS)
     filename_note = f" (from file: {filename})" if filename else ""
-
-    user_prompt = DOCUMENT_SUBTOPIC_USER_PROMPT_TEMPLATE.format(
-        filename_note=filename_note, document_text=truncated,
-    )
-    messages = [
-        {"role": "system", "content": DOCUMENT_SUBTOPIC_SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
-
-    # Fallback "topic" label only used if the model's response is missing
-    # one -- _post_process_subtopics only fills this in when absent.
+    # Fallback "topic" label only used if no response includes one.
     fallback_topic = filename or "Uploaded document"
-    return _call_with_json_retry(client, messages, lambda data: _post_process_subtopics(data, fallback_topic))
+    chunk_size = _char_limit(document_text, MAX_SUBTOPIC_DOCUMENT_CHARS, 3400)
+    chunks = _split_text(document_text, chunk_size)
+
+    topic, subtopics, seen = None, [], set()
+    for i, chunk in enumerate(chunks, start=1):
+        user_prompt = DOCUMENT_SUBTOPIC_USER_PROMPT_TEMPLATE.format(
+            filename_note=filename_note, document_text=chunk,
+        )
+        if len(chunks) > 1:
+            user_prompt += f"\nThis is part {i} of {len(chunks)}. Return at most 4 subtopics."
+        messages = [
+            {"role": "system", "content": DOCUMENT_SUBTOPIC_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        print(f"Analysing document part {i} of {len(chunks)}...")
+        result = _call_with_json_retry(client, messages, lambda data: data)
+
+        topic = topic or result.get("topic")
+        for sub in result.get("subtopics") or []:
+            key = str(sub.get("title", "")).strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                subtopics.append(sub)
+
+    return _post_process_subtopics(
+        {"topic": topic or fallback_topic, "subtopics": subtopics}, fallback_topic
+    )
 
 
 def _post_process(lesson: dict, topic: str) -> dict:

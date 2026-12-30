@@ -1,6 +1,9 @@
 # Environments
 .env
 *.env
+client_secret*.json
+token*.json
+.streamlit/secrets.toml
 .venv/
 venv/
 ENV/

@@ -3,37 +3,43 @@ Classroom_Tutor.py
 
 Streamlit front-end for the AI Technical Classroom Tutor.
 
+- Paste a Groq API key and click Connect in the sidebar before generating
+  anything -- the key is verified with a free metadata call and kept only
+  in memory for this session (never written to disk). If GROQ_API_KEY is
+  already set in .env, that's used as a fallback until you connect a
+  pasted key, which always takes priority once set.
 - Break a broad topic into subtopics/chapters, then generate a video for
   just one chapter instead of one giant video for the whole topic.
 - On-screen text (titles, code, diagrams, etc.) always stays in English;
   narration can be spoken in any supported language (Hindi and others)
   while the visuals stay readable with the built-in Latin/Cyrillic fonts.
-- Every generation gets its own timestamped folder under output/runs/.
-  There is no cap on how many videos are kept: generate every chapter at
-  once, and every video stays on disk (and in the sidebar list) until you
-  delete it yourself.
-- The video list, player, download and delete controls live in the
-  SIDEBAR. The main page shows no video preview; it shows a quiz tied to
-  whichever video is selected in the sidebar.
+- Every generation is rendered in a temporary directory and uploaded
+  straight to the signed-in user's own Google Drive (inside an
+  `AI Technical Tutor Videos` folder), along with its `lesson.json` so
+  quizzes and study materials persist across reloads and devices.
+- Earlier videos stay listed/watchable in the sidebar WHILE a new video
+  is rendering; full Drive controls return when generation finishes.
+- The video list, player, Drive link, download and delete controls live
+  in the SIDEBAR. The main page shows no video preview; it shows a quiz
+  and study materials tied to whichever video is selected in the sidebar.
 - YouTube-style keyboard shortcuts work on the sidebar video player
   (Space/K, J/L, arrows, M, F, 0-9, Shift+,/. for speed, etc.).
 
 Run with:
     streamlit run Classroom_Tutor.py
 
-Place this file in the same folder as app.py / composer.py / voice.py
+Place this file in the same folder as composer.py / voice.py / document_tools.py
 (the project root) so the existing imports resolve.
 """
 
-import io
 import json
 import os
 import random
 import re
 import shutil
+import tempfile
 import time
 import traceback
-import zipfile
 from pathlib import Path
 
 import streamlit as st
@@ -41,164 +47,14 @@ import streamlit.components.v1 as components
 
 from agents.lesson_agent import (
     generate_lesson, generate_subtopics, generate_subtopics_from_document, generate_quiz,
+    set_api_key, get_active_api_key, test_api_key,
 )
 from agents.youtube_agent import generate_study_pack, flowchart_to_dot, notes_to_markdown
+from document_tools import extract_document_text
+from google_auth import require_google_login, get_credentials, render_account_sidebar
+import gdrive_store
 import composer
 import voice as voice_module
-
-# ---------------------------------------------------------------------------
-# Document upload -> plain text extraction
-# ---------------------------------------------------------------------------
-# Supports PDF (PyMuPDF, with OCR fallback for scanned/image-only pages),
-# Word (.docx via python-docx), plain text/markdown, and images (PNG/JPG/
-# WEBP via OCR).
-# Needs: pip install pymupdf python-docx pytesseract pillow
-#   + the Tesseract OCR binary itself installed on the system (OCR can't
-#     work from the Python package alone):
-#       macOS:   brew install tesseract
-#       Ubuntu:  sudo apt-get install tesseract-ocr
-#       Windows: https://github.com/UB-Mannheim/tesseract/wiki
-
-_OCR_DPI = 200  # good balance of OCR accuracy vs. speed/memory for scanned pages
-
-# If Tesseract isn't on the system PATH, pytesseract has no way to find the
-# `tesseract` binary and every OCR call fails with a generic error. Rather
-# than requiring the user to edit their PATH, we look in a few places
-# ourselves the first time OCR is used:
-#   1. the TESSERACT_CMD environment variable, if set (an explicit override)
-#   2. `tesseract`/`tesseract.exe` already on PATH (the normal case)
-#   3. the default install locations the Windows/macOS/Linux installers use
-_TESSERACT_FALLBACK_PATHS = [
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-    r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-    "/usr/local/bin/tesseract",       # Homebrew (Intel Mac)
-    "/opt/homebrew/bin/tesseract",    # Homebrew (Apple Silicon)
-    "/usr/bin/tesseract",             # apt on Linux
-]
-
-_tesseract_configured = False
-
-
-def _configure_tesseract():
-    """Points pytesseract at a real `tesseract` binary if it isn't already
-    resolvable on PATH. Runs once (cached via _tesseract_configured)."""
-    global _tesseract_configured
-    if _tesseract_configured:
-        return
-    _tesseract_configured = True
-
-    import pytesseract
-
-    env_override = os.environ.get("TESSERACT_CMD")
-    if env_override and Path(env_override).exists():
-        pytesseract.pytesseract.tesseract_cmd = env_override
-        return
-
-    if shutil.which("tesseract"):
-        return  # already on PATH -- nothing to do
-
-    for candidate in _TESSERACT_FALLBACK_PATHS:
-        if Path(candidate).exists():
-            pytesseract.pytesseract.tesseract_cmd = candidate
-            return
-    # If none of these match, we leave it alone -- pytesseract will raise
-    # its usual error, and _ocr_image()'s except clause below still turns
-    # that into an actionable message, now also mentioning TESSERACT_CMD.
-
-
-def _ocr_image(image) -> str:
-    """OCRs a single PIL Image to text. Raises a clear, actionable error if
-    pytesseract or the underlying Tesseract binary isn't installed."""
-    try:
-        import pytesseract
-    except ImportError as exc:
-        raise RuntimeError(
-            "Image/scanned-document support needs the `pytesseract` package: "
-            "pip install pytesseract"
-        ) from exc
-    _configure_tesseract()
-    try:
-        return pytesseract.image_to_string(image).strip()
-    except Exception as exc:  # noqa: BLE001 - almost always a missing/unfound Tesseract binary
-        raise RuntimeError(
-            "OCR failed -- Tesseract's binary couldn't be found or run. It's installed but "
-            "not on your system PATH, and isn't at any of the default install locations "
-            "this app checks either. Fix it by either adding Tesseract's install folder to "
-            "your PATH, or setting the TESSERACT_CMD environment variable to the full path "
-            "of the tesseract executable (e.g. on Windows: "
-            r'set TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe'
-            ") before running `streamlit run Classroom_Tutor.py`."
-        ) from exc
-
-
-def extract_document_text(uploaded_file) -> str:
-    """Pulls plain text out of an uploaded Streamlit file (PDF/DOCX/TXT/MD/
-    PNG/JPG) for topic breakdown and lesson grounding. Raises a clear,
-    user-facing error on anything it can't parse rather than crashing the
-    app.
-
-    PDFs are read for their actual embedded text first; if a PDF has no
-    selectable text at all (a scanned/photographed document with no text
-    layer), every page is rasterized and OCR'd instead, so scanned PDFs
-    work the same way plain images do.
-    """
-    name = uploaded_file.name.lower()
-    data = uploaded_file.getvalue()
-
-    if name.endswith(".pdf"):
-        try:
-            import fitz  # PyMuPDF
-        except ImportError as exc:
-            raise RuntimeError("PDF support needs the `PyMuPDF` package: pip install pymupdf") from exc
-
-        with fitz.open(stream=data, filetype="pdf") as pdf:
-            text = "\n\n".join(page.get_text() for page in pdf).strip()
-            if text:
-                return text
-
-            # No embedded text at all -- likely a scanned/photographed PDF.
-            # Rasterize each page and OCR it instead.
-            from PIL import Image
-            ocr_pages = []
-            for page in pdf:
-                pix = page.get_pixmap(dpi=_OCR_DPI)
-                page_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                ocr_pages.append(_ocr_image(page_img))
-            text = "\n\n".join(p for p in ocr_pages if p).strip()
-
-        if not text:
-            raise RuntimeError(
-                "No text could be extracted from this PDF, even with OCR -- the "
-                "scan quality may be too low, or the pages may be blank."
-            )
-        return text
-
-    if name.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff")):
-        from PIL import Image
-        image = Image.open(io.BytesIO(data)).convert("RGB")
-        text = _ocr_image(image)
-        if not text:
-            raise RuntimeError(
-                "No text could be detected in this image (OCR found nothing). "
-                "Make sure it's a clear photo/screenshot of text, not a diagram or photo."
-            )
-        return text
-
-    if name.endswith(".docx"):
-        try:
-            import docx
-        except ImportError as exc:
-            raise RuntimeError("Word support needs the `python-docx` package: pip install python-docx") from exc
-        document = docx.Document(io.BytesIO(data))
-        return "\n".join(p.text for p in document.paragraphs).strip()
-
-    if name.endswith(".txt") or name.endswith(".md"):
-        return data.decode("utf-8", errors="ignore").strip()
-
-    raise RuntimeError(
-        f"Unsupported file type: {uploaded_file.name} "
-        "(use PDF, DOCX, TXT, MD, PNG, JPG, WEBP, BMP, or TIFF)"
-    )
 
 
 st.set_page_config(
@@ -206,6 +62,10 @@ st.set_page_config(
     page_icon="🎓",
     layout="centered",
 )
+
+current_user = require_google_login()
+google_creds = get_credentials()
+user_email = current_user["email"]
 
 
 # ---------------------------------------------------------------------------
@@ -356,75 +216,49 @@ def inject_youtube_shortcuts(autoplay_next: bool = True):
 inject_youtube_shortcuts(st.session_state.get("autoplay_next", True))
 
 # ---------------------------------------------------------------------------
-# Stored videos (no cap -- videos stay until you delete them)
+# Stored videos — per-user Google Drive (`AI Technical Tutor Videos` folder)
 # ---------------------------------------------------------------------------
-# All generations live under RUNS_ROOT, one subfolder per video, named
-# "<sortable-timestamp>_<topic-slug>" so simple alphabetical sorting of the
-# folder names is also chronological order -- no separate manifest file
-# needed. The filesystem itself is the source of truth, so the list
-# survives a page refresh or a fresh `streamlit run`.
-
-RUNS_ROOT = Path("output/runs")
-
+# Each signed-in Gmail user stores their own videos and paired lesson.json
+# files in their own Google Drive. Locally, rendered scenes live only in a
+# temporary folder that is deleted right after the upload succeeds; a copy
+# of the final MP4 is cached in a per-user temp directory for smooth playback.
 
 def _slugify(text: str, max_len: int = 40) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.strip().lower()).strip("-")
     return (slug or "video")[:max_len]
 
 
-def list_video_runs():
-    """All existing run folders that actually contain a rendered video,
-    oldest first (folder-name order == creation order)."""
-    if not RUNS_ROOT.exists():
-        return []
-    runs = []
-    for d in sorted(RUNS_ROOT.iterdir()):
-        if d.is_dir() and (d / "final_lesson.mp4").exists():
-            runs.append(d)
-    return runs
+def ensure_drive_folder(creds) -> str:
+    folder_id = st.session_state.get("gdrive_folder_id")
+    if folder_id:
+        return folder_id
+    folder_id = gdrive_store.get_or_create_folder(creds)
+    st.session_state["gdrive_folder_id"] = folder_id
+    return folder_id
 
 
-def make_run_dir(topic: str) -> Path:
-    """Creates a new, uniquely named folder for one generation."""
-    run_id = f"{int(time.time() * 1000)}_{_slugify(topic)}"
-    run_dir = RUNS_ROOT / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    return run_dir
+def refresh_drive_videos(creds) -> list:
+    folder_id = ensure_drive_folder(creds)
+    videos = gdrive_store.list_videos(creds, folder_id=folder_id)
+    st.session_state["gdrive_videos"] = videos
+    st.session_state["gdrive_videos_loaded"] = True
+    st.session_state["gdrive_zip_bytes"] = None
+    st.session_state["gdrive_zip_count"] = 0
+    return videos
 
 
-def delete_run(run_dir: Path):
-    shutil.rmtree(run_dir, ignore_errors=True)
-
-
-def run_display_topic(run_dir: Path) -> str:
-    """Best-effort human-readable topic name for a run folder, preferring
-    the saved lesson.json (has the real topic) over the folder name (a
-    slug) when it's available."""
-    fallback = run_dir.name.split("_", 1)[-1].replace("-", " ")
-    lesson_path = run_dir / "lesson.json"
-    if lesson_path.exists():
+def get_drive_videos(creds) -> list:
+    if not st.session_state.get("gdrive_videos_loaded"):
         try:
-            return json.loads(lesson_path.read_text(encoding="utf-8")).get("topic", fallback)
-        except Exception:  # noqa: BLE001 - display fallback only, never fatal
-            return fallback
-    return fallback
+            return refresh_drive_videos(creds)
+        except Exception as exc:  # noqa: BLE001 - keep UI usable if Drive transiently fails
+            st.sidebar.error(f"❌ {exc}")
+            return []
+    return st.session_state.get("gdrive_videos", [])
 
 
-def build_videos_zip(run_dirs) -> bytes:
-    """Bundles every run's final_lesson.mp4 into a single in-memory ZIP,
-    named after each video's topic (with a numeric prefix so the archive
-    also preserves generation order). Returns the raw ZIP bytes, ready to
-    hand straight to st.download_button -- nothing is written to disk."""
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as zf:
-        for i, run_dir in enumerate(run_dirs, start=1):
-            video_path = run_dir / "final_lesson.mp4"
-            if not video_path.exists():
-                continue
-            arcname = f"{i:02d}_{_slugify(run_display_topic(run_dir))}.mp4"
-            zf.write(video_path, arcname=arcname)
-    buffer.seek(0)
-    return buffer.getvalue()
+def make_run_id(topic: str) -> str:
+    return f"{int(time.time() * 1000)}_{_slugify(topic)}"
 
 
 # ---------------------------------------------------------------------------
@@ -436,27 +270,15 @@ def get_language_options():
     return voice_module.list_languages()
 
 
-def run_pipeline(topic: str, language_key: str, language_label: str, gender: str, output_dir: Path,
-                  progress_callback=None, source_document: str = None):
-    """Runs lesson generation + video rendering into `output_dir` (a fresh,
-    unique folder per generation -- see make_run_dir). Returns
-    (lesson, video_path).
+def run_pipeline(topic: str, language_key: str, language_label: str, gender: str,
+                 progress_callback=None, upload_progress_callback=None, source_document: str = None):
+    """Generates the lesson + renders the video inside a temporary directory,
+    then uploads both `lesson.json` and `final_lesson.mp4` to the signed-in
+    user's Google Drive. Returns (lesson, video_item, cached_video_path).
 
-    `language_key` / `language_label` are forwarded into generate_lesson()
-    so the narration is actually written/spoken in that language -- on-screen
-    text (titles, code, diagrams, etc.) always stays English regardless.
-
-    `progress_callback`, if given, is forwarded straight to
-    composer.render_lesson's on_progress hook -- called after each scene
-    finishes so the UI can show live % completion instead of only a
-    "done" message at the very end.
-
-    `source_document`, if given (uploaded-document mode), is forwarded to
-    generate_lesson() so this chapter's content stays grounded in the
-    document's actual text instead of being invented purely from the topic.
+    The temp directory is deleted automatically once the upload completes;
+    only a per-user playback cache copy of `final_lesson.mp4` is kept locally.
     """
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     resolved_voice = voice_module.resolve_voice(language_key, gender)
     if resolved_voice != voice_module.DEFAULT_VOICE:
         voice_module.DEFAULT_VOICE = resolved_voice  # noqa: matches app.py's CLI behavior
@@ -465,11 +287,33 @@ def run_pipeline(topic: str, language_key: str, language_label: str, gender: str
         topic, language=language_key, language_name=language_label, source_document=source_document,
     )
 
-    lesson_path = output_dir / "lesson.json"
-    lesson_path.write_text(json.dumps(lesson, indent=2), encoding="utf-8")
+    run_id = make_run_id(topic)
+    display_topic = lesson.get("topic") or topic
+    folder_id = ensure_drive_folder(google_creds)
 
-    final_video = composer.render_lesson(lesson, output_dir=output_dir, on_progress=progress_callback)
-    return lesson, final_video
+    with tempfile.TemporaryDirectory(prefix="tutor_run_") as tmp_dir_str:
+        output_dir = Path(tmp_dir_str)
+        lesson_path = output_dir / "lesson.json"
+        lesson_path.write_text(json.dumps(lesson, indent=2), encoding="utf-8")
+
+        final_video = composer.render_lesson(
+            lesson, output_dir=output_dir, on_progress=progress_callback,
+        )
+
+        video_item = gdrive_store.upload_lesson_to_drive(
+            creds=google_creds,
+            folder_id=folder_id,
+            run_id=run_id,
+            topic=display_topic,
+            video_path=final_video,
+            lesson_path=lesson_path,
+            progress_callback=upload_progress_callback,
+        )
+
+        cached_path = gdrive_store.user_cache_dir(user_email) / f"{video_item['id']}.mp4"
+        shutil.copy2(final_video, cached_path)
+
+    return lesson, video_item, cached_path
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +321,7 @@ def run_pipeline(topic: str, language_key: str, language_label: str, gender: str
 # ---------------------------------------------------------------------------
 
 for key, default in {
+    "groq_connected": False,
     "subtopics_result": None,   # {"topic": ..., "subtopics": [...]}
     "selected_subtopic_id": None,
     "lesson": None,
@@ -484,30 +329,39 @@ for key, default in {
     "document_key": None,       # "<filename>:<size>" of the currently-loaded document, for change detection
     "document_text": None,      # extracted plain text of the uploaded document
     "document_name": None,      # original filename, for display + as a fallback topic label
-    "selected_run_name": None,  # which run folder's video is currently shown in the sidebar player
-    "quiz_by_run": {},          # {run_name: {"quiz": [...]}}
-    "quiz_answers_by_run": {},  # {run_name: {question_id: selected_option_string}}
-    "quiz_submitted_by_run": {},  # {run_name: bool}
-    "study_by_run": {},         # {run_name: study pack dict (summary/notes/flashcards/flowchart)}
-    "study_fc_order": {},       # {run_name: [flashcard indexes in display order]}
-    "study_fc_pos": {},         # {run_name: current flashcard position}
-    "study_fc_show": {},        # {run_name: bool, answer revealed}
+    "selected_run_name": None,  # Drive file ID of the video currently shown in the sidebar player
+    "gdrive_folder_id": None,   # Drive folder ID for AI Technical Tutor Videos
+    "gdrive_videos": [],        # cached list of video metadata dicts from the user's Drive
+    "gdrive_videos_loaded": False,
+    "gdrive_zip_bytes": None,   # prepared ZIP archive bytes (built only on click)
+    "gdrive_zip_count": 0,
+    "lesson_by_run": {},        # {drive_file_id: parsed lesson dict}
+    "quiz_by_run": {},          # {drive_file_id: {"quiz": [...]}}
+    "quiz_answers_by_run": {},  # {drive_file_id: {question_id: selected_option_string}}
+    "quiz_submitted_by_run": {},  # {drive_file_id: bool}
+    "study_by_run": {},         # {drive_file_id: study pack dict (summary/notes/flashcards/flowchart)}
+    "study_fc_order": {},       # {drive_file_id: [flashcard indexes in display order]}
+    "study_fc_pos": {},         # {drive_file_id: current flashcard position}
+    "study_fc_show": {},        # {drive_file_id: bool, answer revealed}
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
 
-def load_lesson_for_run(run_dir: Path):
-    """Loads the saved lesson.json for a run folder, if present. Returns
-    None (rather than raising) on any problem -- the quiz section treats
-    that as "no quiz available for this video" instead of crashing."""
-    lesson_path = run_dir / "lesson.json"
-    if not lesson_path.exists():
+def load_lesson_for_video(video_item: dict):
+    """Loads the paired lesson.json from session cache or the user's Google
+    Drive. Returns None on any problem so the quiz/study sections gracefully
+    show unavailable instead of crashing."""
+    file_id = video_item["id"]
+    if file_id in st.session_state.lesson_by_run:
+        return st.session_state.lesson_by_run[file_id]
+    lesson_file_id = video_item.get("lesson_file_id")
+    if not lesson_file_id:
         return None
-    try:
-        return json.loads(lesson_path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return None
+    lesson = gdrive_store.load_lesson_json(google_creds, lesson_file_id)
+    if lesson is not None:
+        st.session_state.lesson_by_run[file_id] = lesson
+    return lesson
 
 
 def lesson_to_source_text(lesson: dict) -> str:
@@ -537,6 +391,58 @@ def _study_fc_shuffle(run_key: str):
     st.session_state.study_fc_pos[run_key] = 0
     st.session_state.study_fc_show[run_key] = False
 
+
+# ---------------------------------------------------------------------------
+# Sidebar — signed-in Google account
+# ---------------------------------------------------------------------------
+render_account_sidebar(on_logout=gdrive_store.clear_user_cache, key_prefix="main")
+
+# ---------------------------------------------------------------------------
+# Sidebar — connect to Groq
+# ---------------------------------------------------------------------------
+# Paste an API key here and click Connect -- it's verified with a free
+# metadata call (no tokens spent) before being activated, and is kept only
+# in this process's memory (never written to disk). If a GROQ_API_KEY is
+# already set in .env, that's used as a fallback until a pasted key is
+# connected, which always takes priority once set (see
+# agents/lesson_agent.py's set_api_key/get_active_api_key).
+
+st.sidebar.header("🔑 Connect to Groq")
+
+env_key_present = bool(os.environ.get("GROQ_API_KEY"))
+
+pasted_key = st.sidebar.text_input(
+    "Groq API key",
+    type="password",
+    placeholder="gsk_...",
+    help="Get one free at console.groq.com/keys. Kept only in this browser "
+         "session's memory -- never written to disk.",
+)
+
+if st.sidebar.button("🔌 Connect", use_container_width=True):
+    if not pasted_key.strip():
+        st.sidebar.error("Paste a key first.")
+    else:
+        with st.sidebar:
+            with st.spinner("Testing connection..."):
+                try:
+                    test_api_key(pasted_key)
+                    set_api_key(pasted_key)
+                    st.session_state.groq_connected = True
+                except Exception as exc:  # noqa: BLE001
+                    st.session_state.groq_connected = False
+                    st.error(f"❌ {exc}")
+
+if st.session_state.groq_connected:
+    st.sidebar.success("🟢 Connected")
+elif env_key_present:
+    st.sidebar.caption("🟡 Using GROQ_API_KEY from .env (untested — paste a key above and Connect to verify)")
+else:
+    st.sidebar.caption("🔴 Not connected yet — paste a key above and click Connect")
+
+groq_ready = bool(get_active_api_key())
+
+st.sidebar.markdown("---")
 
 # ---------------------------------------------------------------------------
 # Sidebar — inputs
@@ -622,45 +528,69 @@ st.sidebar.caption(f"Voice: `{resolved_voice_preview}`")
 
 if source_mode == "Upload a document":
     break_label = "🔍 Break document into subtopics"
-    break_disabled = not st.session_state.document_text
+    break_disabled = (not st.session_state.document_text) or (not groq_ready)
 else:
     break_label = "🔍 Break into subtopics"
-    break_disabled = False
+    break_disabled = not groq_ready
 
 break_clicked = st.sidebar.button(break_label, use_container_width=True, disabled=break_disabled)
 
 st.sidebar.markdown("---")
-existing_count = len(list_video_runs())
-st.sidebar.caption(f"📼 {existing_count} video{'s' if existing_count != 1 else ''} stored")
-st.sidebar.caption("Videos are kept until you delete them.")
+sidebar_drive_videos = get_drive_videos(google_creds)
+existing_count = len(sidebar_drive_videos)
+st.sidebar.caption(f"☁️ {existing_count} video{'s' if existing_count != 1 else ''} in your Google Drive")
+st.sidebar.caption(f"Folder: `{gdrive_store.APP_FOLDER_NAME}`")
 
 st.sidebar.markdown("---")
 st.sidebar.caption(
     "Pipeline: topic or uploaded document → subtopics (optional) → lesson JSON (Groq, "
     "grounded in the document when one is uploaded) → per-scene narration (Edge TTS) → "
-    "visual render → merge → final_lesson.mp4"
+    "visual render → merge → upload to your Google Drive"
 )
 
 # ---------------------------------------------------------------------------
-# Live "finished so far" list (shown while a batch is still generating)
+# Live sidebar list (shown while a generation is still running)
 # ---------------------------------------------------------------------------
 # Streamlit runs the whole script top-to-bottom while videos render, so the
-# normal sidebar list (further down) can't appear until the batch is done --
-# and clicking any button mid-run would abort the generation. Instead, each
-# finished video is appended here as a plain expander + player (no buttons),
-# which is safe to open and watch while the remaining chapters render. The
-# section is cleared when the run ends and the full interactive list takes over.
+# normal sidebar list (further down) can't appear until generation is done --
+# and clicking any button mid-run would abort the generation. Instead, this
+# temporary section holds plain expanders + players (no buttons), which are
+# safe to open and watch while rendering continues:
+#   - "Earlier videos": everything already stored, shown at the start of a run
+#   - "Finished so far": each video completed during the current batch
+# The section is cleared when the run ends and the full interactive list
+# (with select / download / delete controls) takes over.
 
 live_slot = st.sidebar.empty()
 live_container = live_slot.container()
 live_count = {"n": 0}
 
 
+def show_existing_videos_while_generating():
+    """Keeps already-cached Drive videos watchable (read-only, no buttons)
+    while a new one renders, without triggering extra Drive downloads."""
+    old = st.session_state.get("gdrive_videos", [])
+    if not old:
+        return
+    cache_dir = gdrive_store.user_cache_dir(user_email)
+    with live_container:
+        st.markdown("---")
+        st.subheader(f"☁️ Your Drive videos ({len(old)})")
+        st.caption("Available while the new video renders. Full controls return when it's done.")
+        for video in old:
+            cached = cache_dir / f"{video['id']}.mp4"
+            with st.expander(video["topic"], expanded=False):
+                if cached.exists() and cached.stat().st_size > 0:
+                    st.video(str(cached))
+                else:
+                    st.markdown(f"[Open in Google Drive]({video['web_view_link']})")
+
+
 def show_live_video(label: str, video_path):
     with live_container:
         if live_count["n"] == 0:
             st.markdown("---")
-            st.subheader("✅ Finished so far")
+            st.subheader("✅ Finished & uploaded so far")
             st.caption(
                 "Open any video to watch it while the rest generate. Download, quiz and "
                 "study tools appear once everything is done."
@@ -671,43 +601,50 @@ def show_live_video(label: str, video_path):
 
 
 def generate_one_video(label: str, chapter_topic: str, status, progress_slot=None):
-    """Runs the full pipeline for one video into a fresh run folder.
-    Used by both the single-video button and the batch-generate button so
-    the two paths can never drift out of sync.
-
-    `progress_slot`, if given, is an st.empty() placeholder that gets a
-    live st.progress bar -- filling in (and re-labeled) after every scene
-    finishes, so each video's own % completion animates in real time
-    instead of the UI just sitting still until the whole thing is done.
-    """
+    """Runs the full pipeline for one video and uploads it to the signed-in
+    user's Google Drive. Returns (lesson, video_item, cached_video_path)."""
     if progress_slot is not None:
         progress_slot.progress(0, text=f"{label}: writing lesson plan…")
 
     def on_progress(scene_id, total_scenes, scene_title, success):
         if progress_slot is None:
             return
-        pct = scene_id / total_scenes
+        pct = min(0.9, (scene_id / total_scenes) * 0.9)
         icon = "✓" if success else "⚠️"
         progress_slot.progress(
             pct, text=f"{label}: {icon} scene {scene_id}/{total_scenes} — {scene_title} ({pct * 100:.0f}%)"
         )
 
-    output_dir = make_run_dir(chapter_topic)
+    def on_upload_progress(fraction):
+        if progress_slot is None:
+            return
+        pct = 0.9 + (fraction * 0.1)
+        progress_slot.progress(
+            min(1.0, pct), text=f"{label}: ☁️ uploading to your Google Drive… ({fraction * 100:.0f}%)"
+        )
+
     start = time.time()
-    lesson, video_path = run_pipeline(
+    lesson, video_item, cached_path = run_pipeline(
         topic=chapter_topic,
         language_key=selected_lang_key,
         language_label=selected_label,
         gender=gender,
-        output_dir=output_dir,
         progress_callback=on_progress if progress_slot is not None else None,
+        upload_progress_callback=on_upload_progress if progress_slot is not None else None,
         source_document=st.session_state.document_text if source_mode == "Upload a document" else None,
     )
+    st.session_state.lesson_by_run[video_item["id"]] = lesson
+    videos = st.session_state.get("gdrive_videos", [])
+    st.session_state["gdrive_videos"] = [video_item] + [v for v in videos if v["id"] != video_item["id"]]
+    st.session_state["gdrive_videos_loaded"] = True
+    st.session_state["gdrive_zip_bytes"] = None
+    st.session_state["gdrive_zip_count"] = 0
+
     elapsed = time.time() - start
     if progress_slot is not None:
-        progress_slot.progress(1.0, text=f"{label}: ✓ complete (100%)")
-    status.write(f"✓ **{label}** done in {elapsed:.0f}s ({len(lesson.get('scenes', []))} scenes)")
-    return lesson, video_path
+        progress_slot.progress(1.0, text=f"{label}: ✓ uploaded to Google Drive (100%)")
+    status.write(f"✓ **{label}** uploaded to Google Drive in {elapsed:.0f}s ({len(lesson.get('scenes', []))} scenes)")
+    return lesson, video_item, cached_path
 
 
 # ---------------------------------------------------------------------------
@@ -720,6 +657,13 @@ st.write(
     "narrated, animated classroom-style video. Break it into chapters and "
     "generate one video per chapter instead of one giant video."
 )
+
+if not groq_ready:
+    st.warning(
+        "🔑 Not connected to Groq yet. Paste your API key in the sidebar and click "
+        "**Connect** before generating anything. Get a free key at "
+        "[console.groq.com/keys](https://console.groq.com/keys)."
+    )
 
 # --- Step 1: break the topic into subtopics -------------------------------
 
@@ -828,26 +772,29 @@ if batch_selection:
         f"🎬 Generate all {len(auto_batch)} videos",
         type="primary",
         use_container_width=True,
-        disabled=not batch_selection,
+        disabled=not batch_selection or not groq_ready,
     )
 
     if batch_clicked:
+        show_existing_videos_while_generating()  # keep older videos watchable during the run
         overall_status = st.status(f"Generating {len(auto_batch)} videos...", expanded=True)
         completed = 0
         try:
             for i, (label, chapter_topic) in enumerate(auto_batch, start=1):
                 overall_status.write(f"**Video {i}/{len(auto_batch)}: {label}**")
                 progress_slot = st.empty()
-                lesson, video_path = generate_one_video(label, chapter_topic, overall_status, progress_slot=progress_slot)
+                lesson, video_item, cached_path = generate_one_video(
+                    label, chapter_topic, overall_status, progress_slot=progress_slot
+                )
                 st.session_state.lesson = lesson
-                st.session_state.video_path = video_path
-                st.session_state.selected_run_name = Path(video_path).parent.name
+                st.session_state.video_path = str(cached_path)
+                st.session_state.selected_run_name = video_item["id"]
                 completed += 1
                 progress_slot.empty()  # clear the bar now that this video is playable
-                show_live_video(label, video_path)
+                show_live_video(label, cached_path)
 
             overall_status.update(
-                label=f"✓ All {len(auto_batch)} videos generated",
+                label=f"✓ All {len(auto_batch)} videos uploaded to Google Drive",
                 state="complete",
                 expanded=False,
             )
@@ -865,23 +812,24 @@ else:
         f"🎬 Generate video: *{chosen_topic_for_video or '...'}*",
         type="primary",
         use_container_width=True,
-        disabled=not chosen_topic_for_video,
+        disabled=not chosen_topic_for_video or not groq_ready,
     )
 
     if generate_clicked:
         if not chosen_topic_for_video:
             st.error("Please enter a topic first.")
         else:
+            show_existing_videos_while_generating()  # keep older videos watchable during the run
             status = st.status(f"Generating lesson for **{chosen_topic_for_video}**...", expanded=True)
             progress_slot = st.empty()
             try:
-                lesson, video_path = generate_one_video(
+                lesson, video_item, cached_path = generate_one_video(
                     chosen_topic_for_video, chosen_topic_for_video, status, progress_slot=progress_slot
                 )
                 st.session_state.lesson = lesson
-                st.session_state.video_path = video_path
-                st.session_state.selected_run_name = Path(video_path).parent.name
-                status.update(label="Done", state="complete", expanded=False)
+                st.session_state.video_path = str(cached_path)
+                st.session_state.selected_run_name = video_item["id"]
+                status.update(label="Done — saved to your Google Drive", state="complete", expanded=False)
                 progress_slot.empty()
             except Exception as exc:  # noqa: BLE001 - surface any pipeline error in the UI
                 status.update(label="Generation failed", state="error", expanded=True)
@@ -890,23 +838,30 @@ else:
                     st.code(traceback.format_exc())
 
 # ---------------------------------------------------------------------------
-# Results — list of every stored video
+# Results — list of every video in the signed-in user's Google Drive
 # ---------------------------------------------------------------------------
-# Lives entirely in the SIDEBAR, below the "Lesson settings" controls above
-# -- not in the main content area. Clicking a title shows that video's
-# player, download, and delete controls right there in the sidebar too;
-# the main page never shows a video preview at all.
+# Lives entirely in the SIDEBAR, below the "Lesson settings" controls above.
+# Videos are fetched strictly from the signed-in Gmail user's Google Drive.
 
 live_slot.empty()  # generation is over: the full interactive list below replaces the live one
 
-video_runs = list_video_runs()  # oldest first
-newest_first_runs = list(reversed(video_runs))
+newest_first_videos = get_drive_videos(google_creds)
 
 with st.sidebar:
-    if newest_first_runs:
-        st.markdown("---")
-        st.subheader(f"Your videos ({len(newest_first_runs)})")
-        st.caption("Click a title to preview it here.")
+    st.markdown("---")
+    hdr_col, ref_col = st.columns([4, 1], vertical_alignment="center")
+    with hdr_col:
+        st.subheader(f"Your Drive videos ({len(newest_first_videos)})")
+    with ref_col:
+        if st.button("🔄", help="Refresh video list from your Google Drive", key="refresh_gdrive"):
+            try:
+                refresh_drive_videos(google_creds)
+                st.rerun()
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"❌ {exc}")
+
+    if newest_first_videos:
+        st.caption("Click a title to play it here. Stored in your Google Drive.")
         st.toggle(
             "▶️ Autoplay next video",
             value=True,
@@ -914,76 +869,113 @@ with st.sidebar:
             help="When a video ends, the next one down the list starts automatically.",
         )
 
-        st.download_button(
-            f"⬇️ Download all {len(newest_first_runs)} (.zip)",
-            data=build_videos_zip(newest_first_runs),
-            file_name="lesson_videos.zip",
-            mime="application/zip",
-            use_container_width=True,
-        )
-
-        run_names = [r.name for r in newest_first_runs]
-
-        # keep the selection valid across reruns: default to whatever was
-        # just generated (video_path), else the newest video, else keep
-        # whatever was selected before if it still exists.
-        if st.session_state.selected_run_name not in run_names:
-            if st.session_state.video_path and Path(st.session_state.video_path).parent.name in run_names:
-                st.session_state.selected_run_name = Path(st.session_state.video_path).parent.name
-            else:
-                st.session_state.selected_run_name = run_names[0]
-
-        for run_dir in newest_first_runs:
-            is_selected = run_dir.name == st.session_state.selected_run_name
-            is_current = (
-                st.session_state.video_path
-                and Path(st.session_state.video_path).resolve() == (run_dir / "final_lesson.mp4").resolve()
+        # Build the ZIP only when explicitly requested so reruns never re-download Drive files.
+        if (
+            st.session_state.gdrive_zip_bytes is not None
+            and st.session_state.gdrive_zip_count == len(newest_first_videos)
+        ):
+            st.download_button(
+                f"⬇️ Download all {len(newest_first_videos)} (.zip)",
+                data=st.session_state.gdrive_zip_bytes,
+                file_name="lesson_videos.zip",
+                mime="application/zip",
+                use_container_width=True,
             )
-            label_text = run_display_topic(run_dir) + ("  🆕" if is_current else "")
+        elif st.button(
+            f"📦 Prepare all {len(newest_first_videos)} (.zip)",
+            use_container_width=True,
+            key="prepare_zip_btn",
+        ):
+            with st.spinner("Bundling videos from your Google Drive..."):
+                try:
+                    st.session_state.gdrive_zip_bytes = gdrive_store.build_videos_zip(
+                        google_creds, newest_first_videos, user_email,
+                    )
+                    st.session_state.gdrive_zip_count = len(newest_first_videos)
+                    st.rerun()
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"❌ {exc}")
+
+        video_ids = [v["id"] for v in newest_first_videos]
+        if st.session_state.selected_run_name not in video_ids:
+            st.session_state.selected_run_name = video_ids[0]
+
+        for video in newest_first_videos:
+            is_selected = video["id"] == st.session_state.selected_run_name
+            label_text = video["topic"]
             if st.button(
                 label_text,
-                key=f"select_{run_dir.name}",
+                key=f"select_{video['id']}",
                 use_container_width=True,
                 type="primary" if is_selected else "secondary",
             ):
-                st.session_state.selected_run_name = run_dir.name
+                st.session_state.selected_run_name = video["id"]
                 st.rerun()
 
-        selected_run = next(r for r in newest_first_runs if r.name == st.session_state.selected_run_name)
-        video_path = selected_run / "final_lesson.mp4"
-        run_topic = run_display_topic(selected_run)
+        selected_video = next(v for v in newest_first_videos if v["id"] == st.session_state.selected_run_name)
+        run_topic = selected_video["topic"]
 
         st.markdown(f"**{run_topic}**")
-        st.video(str(video_path))
-        st.caption("⌨️ Shortcuts: Space/K play · J/L ±10s · ←/→ ±5s · ↑/↓ volume · M mute · F fullscreen · 0-9 jump · Shift+,/. speed")
+        cached_file = gdrive_store.user_cache_dir(user_email) / f"{selected_video['id']}.mp4"
+        local_video_path = None
+        try:
+            if cached_file.exists() and cached_file.stat().st_size > 0:
+                local_video_path = cached_file
+            else:
+                with st.spinner("Loading video from your Google Drive..."):
+                    local_video_path = gdrive_store.download_video_to_cache(
+                        google_creds, selected_video["id"], user_email,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"❌ {exc}")
 
-        with open(video_path, "rb") as f:
-            st.download_button(
-                "⬇️ Download",
-                data=f,
-                file_name=f"{_slugify(run_topic)}.mp4",
-                mime="video/mp4",
-                use_container_width=True,
-                key=f"dl_{selected_run.name}",
-            )
-        if st.button("🗑️ Delete", use_container_width=True, key=f"del_{selected_run.name}"):
-            delete_run(selected_run)
-            if st.session_state.video_path and Path(st.session_state.video_path).resolve() == video_path.resolve():
-                st.session_state.video_path = None
-                st.session_state.lesson = None
-            st.session_state.selected_run_name = None
-            st.rerun()
+        if local_video_path is not None:
+            st.video(str(local_video_path))
+            st.caption("⌨️ Shortcuts: Space/K play · J/L ±10s · ←/→ ±5s · ↑/↓ volume · M mute · F fullscreen · 0-9 jump · Shift+,/. speed")
+
+        st.link_button(
+            "☁️ Open in Google Drive",
+            url=selected_video["web_view_link"],
+            use_container_width=True,
+        )
+
+        if local_video_path is not None:
+            with open(local_video_path, "rb") as f:
+                st.download_button(
+                    "⬇️ Download",
+                    data=f,
+                    file_name=f"{_slugify(run_topic)}.mp4",
+                    mime="video/mp4",
+                    use_container_width=True,
+                    key=f"dl_{selected_video['id']}",
+                )
+        if st.button("🗑️ Delete from Drive", use_container_width=True, key=f"del_{selected_video['id']}"):
+            try:
+                with st.spinner("Moving video to Google Drive Trash..."):
+                    gdrive_store.delete_video(google_creds, selected_video, user_email)
+                st.session_state.gdrive_videos = [
+                    v for v in st.session_state.gdrive_videos if v["id"] != selected_video["id"]
+                ]
+                st.session_state.lesson_by_run.pop(selected_video["id"], None)
+                st.session_state.gdrive_zip_bytes = None
+                st.session_state.gdrive_zip_count = 0
+                st.session_state.selected_run_name = None
+                st.rerun()
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"❌ {exc}")
+    else:
+        st.caption("No videos in your Google Drive yet. Generate your first lesson to save it there!")
 
 # ---------------------------------------------------------------------------
 # Quiz — main page, based on whichever video is selected in the sidebar
 # ---------------------------------------------------------------------------
 
-if newest_first_runs and st.session_state.selected_run_name:
-    quiz_run_dir = next((r for r in newest_first_runs if r.name == st.session_state.selected_run_name), None)
+if newest_first_videos and st.session_state.selected_run_name:
+    quiz_video = next((v for v in newest_first_videos if v["id"] == st.session_state.selected_run_name), None)
 
-    if quiz_run_dir is not None:
-        run_key = quiz_run_dir.name
-        run_topic = run_display_topic(quiz_run_dir)
+    if quiz_video is not None:
+        run_key = quiz_video["id"]
+        run_topic = quiz_video["topic"]
 
         st.markdown("---")
         st.subheader(f"📝 Quiz: {run_topic}")
@@ -991,14 +983,14 @@ if newest_first_runs and st.session_state.selected_run_name:
         existing_quiz = st.session_state.quiz_by_run.get(run_key)
 
         if existing_quiz is None:
-            quiz_lesson = load_lesson_for_run(quiz_run_dir)
+            quiz_lesson = load_lesson_for_video(quiz_video)
             if quiz_lesson is None:
                 st.caption("No saved lesson data for this video — can't generate a quiz.")
             else:
                 num_q = st.slider(
                     "Number of questions", min_value=3, max_value=10, value=5, key=f"numq_{run_key}",
                 )
-                if st.button("🧠 Generate quiz for this video", key=f"genquiz_{run_key}"):
+                if st.button("🧠 Generate quiz for this video", key=f"genquiz_{run_key}", disabled=not groq_ready):
                     with st.spinner("Writing quiz questions..."):
                         try:
                             quiz_result = generate_quiz(quiz_lesson, num_questions=num_q)
@@ -1075,12 +1067,12 @@ if newest_first_runs and st.session_state.selected_run_name:
 # Study materials — summary, notes, flashcards, flowchart for the selected video
 # ---------------------------------------------------------------------------
 
-if newest_first_runs and st.session_state.selected_run_name:
-    study_run_dir = next((r for r in newest_first_runs if r.name == st.session_state.selected_run_name), None)
+if newest_first_videos and st.session_state.selected_run_name:
+    study_video = next((v for v in newest_first_videos if v["id"] == st.session_state.selected_run_name), None)
 
-    if study_run_dir is not None:
-        s_key = study_run_dir.name
-        s_topic = run_display_topic(study_run_dir)
+    if study_video is not None:
+        s_key = study_video["id"]
+        s_topic = study_video["topic"]
 
         st.markdown("---")
         st.subheader(f"📚 Study materials: {s_topic}")
@@ -1088,13 +1080,13 @@ if newest_first_runs and st.session_state.selected_run_name:
         pack = st.session_state.study_by_run.get(s_key)
 
         if pack is None:
-            study_lesson = load_lesson_for_run(study_run_dir)
+            study_lesson = load_lesson_for_video(study_video)
             if study_lesson is None:
                 st.caption("No saved lesson data for this video — can't generate study materials.")
             else:
                 st.caption("Get a summary, notes, flashcards and a flowchart built from this video's lesson.")
                 num_cards = st.slider("Number of flashcards", 5, 20, 10, key=f"numfc_{s_key}")
-                if st.button("✨ Generate study materials", key=f"genstudy_{s_key}", type="primary"):
+                if st.button("✨ Generate study materials", key=f"genstudy_{s_key}", type="primary", disabled=not groq_ready):
                     with st.spinner("Writing summary, notes, flashcards and flowchart..."):
                         try:
                             new_pack = generate_study_pack(
@@ -1185,7 +1177,7 @@ if newest_first_runs and st.session_state.selected_run_name:
                 st.session_state.study_fc_show.pop(s_key, None)
                 st.rerun()
 
-if not st.session_state.subtopics_result and not newest_first_runs and not break_clicked:
+if not st.session_state.subtopics_result and not newest_first_videos and not break_clicked:
     st.info(
         "Enter a topic, or switch to **Upload a document** in the sidebar. Click "
         "**Break into subtopics** to get a chapter list first, or just click "
