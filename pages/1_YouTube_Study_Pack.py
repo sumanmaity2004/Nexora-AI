@@ -220,13 +220,11 @@ with tab_cards:
             else '<div class="nx-fc-back" style="color:#64748B;font-size:0.86rem;">Try to recall the answer, then click Reveal.</div>'
         )
         st.markdown(
-            f"""
-            <div class="nx-flashcard">
-                <div class="nx-fc-label">Flashcard {pos + 1} of {len(order)}</div>
-                <div class="nx-fc-front">{html.escape(card["front"])}</div>
-                {yt_back_html}
-            </div>
-            """,
+            f'<div class="nx-flashcard">'
+            f'<div class="nx-fc-label">Flashcard {pos + 1} of {len(order)}</div>'
+            f'<div class="nx-fc-front">{html.escape(card["front"])}</div>'
+            f'{yt_back_html}'
+            f'</div>',
             unsafe_allow_html=True,
         )
 

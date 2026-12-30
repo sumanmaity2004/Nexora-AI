@@ -439,13 +439,11 @@ def require_google_login() -> dict:
     _render_google_button(auth_url)
 
     st.markdown(
-        """
-        <p class="g-privacy-note">
-            🔒 We only request your email/profile and <code>drive.file</code> access for files created
-            by this app — we never see your other Drive files.
-            · <a href="?page=privacy" target="_blank" rel="noopener">Privacy Policy</a>
-        </p>
-        """,
+        '<p class="g-privacy-note">'
+        '🔒 We only request your email/profile and <code>drive.file</code> access for files created '
+        'by this app — we never see your other Drive files. '
+        '· <a href="?page=privacy" target="_blank" rel="noopener">Privacy Policy</a>'
+        '</p>',
         unsafe_allow_html=True,
     )
     st.stop()
@@ -469,15 +467,13 @@ def render_account_sidebar(on_logout=None, key_prefix: str = "acct") -> None:
 
     with st.sidebar:
         st.markdown(
-            f"""
-            <div class="nx-acct-card">
-                {avatar_html}
-                <div class="nx-acct-meta">
-                    <div class="nx-acct-name">{name}</div>
-                    <div class="nx-acct-email">{email}</div>
-                </div>
-            </div>
-            """,
+            f'<div class="nx-acct-card">'
+            f'{avatar_html}'
+            f'<div class="nx-acct-meta">'
+            f'<div class="nx-acct-name">{name}</div>'
+            f'<div class="nx-acct-email">{email}</div>'
+            f'</div>'
+            f'</div>',
             unsafe_allow_html=True,
         )
         if st.button("🚪 Sign out", use_container_width=True, key=f"{key_prefix}_signout"):

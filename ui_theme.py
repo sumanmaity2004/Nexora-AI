@@ -52,8 +52,8 @@ def apply_theme() -> None:
         /* Comfortable centered content width */
         .main .block-container {
             max-width: 920px;
-            padding-top: 2rem;
-            padding-bottom: 4rem;
+            padding-top: 3.1rem;
+            padding-bottom: 3rem;
         }
 
         /* Hide noisy default chrome */
@@ -199,14 +199,14 @@ def apply_theme() -> None:
         /* ---- Custom Nexora components ---- */
         .nx-hero {
             position: relative;
-            padding: 1.85rem 2rem;
+            padding: 1.55rem 1.85rem;
             border-radius: 20px;
             background:
                 radial-gradient(ellipse 90% 100% at 100% 0%, rgba(34, 211, 238, 0.14), transparent 55%),
                 linear-gradient(145deg, rgba(30, 41, 59, 0.72) 0%, rgba(15, 23, 42, 0.90) 100%);
             border: 1px solid rgba(129, 140, 248, 0.25);
             box-shadow: 0 20px 50px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-            margin-bottom: 1.4rem;
+            margin-bottom: 1.1rem;
             overflow: hidden;
         }
         .nx-badge {
@@ -412,29 +412,25 @@ def render_hero(badge: str, title: str, subtitle: str, pills: list[tuple[str, st
         pills_html = f'<div class="nx-pills">{"".join(items)}</div>'
 
     st.markdown(
-        f"""
-        <div class="nx-hero">
-            <div class="nx-badge">{html.escape(badge)}</div>
-            <h1 class="nx-hero-title">{html.escape(title)}</h1>
-            <p class="nx-hero-sub">{html.escape(subtitle)}</p>
-            {pills_html}
-        </div>
-        """,
+        f'<div class="nx-hero">'
+        f'<div class="nx-badge">{html.escape(badge)}</div>'
+        f'<h1 class="nx-hero-title">{html.escape(title)}</h1>'
+        f'<p class="nx-hero-sub">{html.escape(subtitle)}</p>'
+        f'{pills_html}'
+        f'</div>',
         unsafe_allow_html=True,
     )
 
 
 def render_feature_cards(cards: list[tuple[str, str, str]]) -> None:
     """Renders a 3-column grid of `(icon, title, description)` glass cards."""
-    parts = []
-    for icon, title, desc in cards:
-        parts.append(
-            f"""
-            <div class="nx-card">
-                <div class="nx-card-icon">{html.escape(icon)}</div>
-                <div class="nx-card-title">{html.escape(title)}</div>
-                <p class="nx-card-desc">{html.escape(desc)}</p>
-            </div>
-            """
-        )
+    parts = [
+        f'<div class="nx-card">'
+        f'<div class="nx-card-icon">{html.escape(icon)}</div>'
+        f'<div class="nx-card-title">{html.escape(title)}</div>'
+        f'<p class="nx-card-desc">{html.escape(desc)}</p>'
+        f'</div>'
+        for icon, title, desc in cards
+    ]
+    # Keep on a single line (no 4-space indentation) so Markdown never treats cards as code blocks.
     st.markdown(f'<div class="nx-grid-3">{"".join(parts)}</div>', unsafe_allow_html=True)
