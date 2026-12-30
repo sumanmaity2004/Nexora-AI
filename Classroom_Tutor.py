@@ -63,6 +63,19 @@ st.set_page_config(
     layout="centered",
 )
 
+# Public privacy policy page (no sign-in required) for Google OAuth Branding.
+if st.query_params.get("page") == "privacy":
+    _privacy_path = Path(__file__).with_name("PRIVACY.md")
+    if _privacy_path.exists():
+        st.markdown(_privacy_path.read_text(encoding="utf-8"))
+    else:
+        st.title("Privacy Policy")
+        st.write(
+            "This app uses Google Sign-In and the drive.file scope solely to save "
+            "and manage lesson videos you create inside your own Google Drive."
+        )
+    st.stop()
+
 current_user = require_google_login()
 google_creds = get_credentials()
 user_email = current_user["email"]
